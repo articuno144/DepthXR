@@ -1,0 +1,25 @@
+{
+  "id": "pico_space_pro",
+  "display_name": "PICO Space Pro",
+  "vendor": "PICO (ByteDance)",
+  "transport_hint": "OpenXR via PICO Connect (DisplayPort Beta / Wi-Fi 7) or Virtual Desktop",
+  "capabilities": {
+    "per_eye_width": 3840,
+    "per_eye_height": 3552,
+    "horizontal_fov_deg": 105.0,
+    "ppd": 36.5,
+    "preferred_refresh_hz": 90.0,
+    "supports_cylinder_layer": true,
+    "supports_foveated_streaming": true,
+    "supports_direct_displayport": true,
+    "supports_eye_tracking": true,
+    "supports_passthrough": true
+  },
+  "virtual_screen": {
+    "distance_m": 2.0,
+    "width_m": 2.8,
+    "curve_radius_m": 3.2,
+    "use_curved_screen": false,
+    "default_ipd_mm": 63.0
+  }
+}

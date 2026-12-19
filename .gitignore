@@ -1,0 +1,43 @@
+# Build & release artifacts
+build/
+dist/
+out/
+cmake-build-*/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+*.addon64
+*.addon32
+
+# IDE / Editor
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+
+# Python / caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Runtime logs & local captures (keep committed docs/validation_assets/)
+*.log
+*.ini
+ReShade.log
+ReShade.ini
+DepthXR.json
+!presets/*.json
+!profiles/*.json
+tmp/
+captures/
+e2e_*/
