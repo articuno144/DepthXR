@@ -966,14 +966,14 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
 
     const bool use_cyl = cylinder_supported_ &&
         (cfg_.prefer_curved_cylinder || frame.screen.use_curved_screen);
+    const bool is_steamvr_rt = (runtime_name_.find("SteamVR") != std::string::npos);
+    const bool flip_x = resolve_flip_override(frame.screen.flip_x_override, cfg_.flip_x_override, is_steamvr_rt);
+    const bool flip_y = resolve_flip_override(frame.screen.flip_y_override, cfg_.flip_y_override, is_steamvr_rt);
+    const bool swap_eyes = (frame.screen.swap_eyes != cfg_.swap_eyes);
+    out_telemetry.effective_flip_x = flip_x;
+    out_telemetry.effective_flip_y = flip_y;
 
     if (fs.shouldRender && has_valid_input) {
-        const bool is_steamvr_rt = (runtime_name_.find("SteamVR") != std::string::npos);
-
-        const bool flip_x = resolve_flip_override(frame.screen.flip_x_override, cfg_.flip_x_override, is_steamvr_rt);
-        const bool flip_y = resolve_flip_override(frame.screen.flip_y_override, cfg_.flip_y_override, is_steamvr_rt);
-        const bool swap_eyes = (frame.screen.swap_eyes != cfg_.swap_eyes);
-
         ID3D11Texture2D* src_left = swap_eyes ? frame.right_texture : frame.left_texture;
         ID3D11Texture2D* src_right = swap_eyes ? frame.left_texture : frame.right_texture;
 

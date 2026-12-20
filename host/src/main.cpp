@@ -28,9 +28,44 @@ constexpr int kExitIpcFailed = 3;
 constexpr int kExitTimeout = 4;
 
 std::atomic<bool> g_running{ true };
+std::atomic<bool> g_shutdown_done{ false };
 
 void signal_handler(int) {
     g_running.store(false, std::memory_order_release);
+}
+
+// Window close, Ctrl+Break, logoff and shutdown do not raise a signal, and Windows kills the
+// process once this returns, so it waits for the main loop to release the headset first.
+BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
+    switch (ctrl_type) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT:
+    case CTRL_LOGOFF_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+        g_running.store(false, std::memory_order_release);
+        for (int i = 0; i < 400 && !g_shutdown_done.load(std::memory_order_acquire); ++i) {
+            Sleep(10);
+        }
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+// Registering Ctrl+Alt+V on an AltGr layout that types a character with it would swallow that
+// character system wide, Word's Paste Special included.
+bool ctrl_alt_types_a_character(UINT vk) {
+    const HKL layout = GetKeyboardLayout(0);
+    BYTE key_state[256] = {};
+    key_state[VK_CONTROL] = 0x80;
+    key_state[VK_LCONTROL] = 0x80;
+    key_state[VK_MENU] = 0x80;
+    key_state[VK_RMENU] = 0x80;
+    wchar_t produced[8] = {};
+    const int n = ToUnicodeEx(vk, MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, layout),
+        key_state, produced, static_cast<int>(std::size(produced)), 0, layout);
+    return n != 0;
 }
 
 void disable_console_quick_edit() {
@@ -153,7 +188,7 @@ void report_bad_argument(const std::string& arg, const char* why) {
 
 int main(int argc, char** argv) {
     std::signal(SIGINT, signal_handler);
-    std::signal(SIGTERM, signal_handler);
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 
     disable_console_quick_edit();
     auto_configure_pico_openxr_runtime();
@@ -303,7 +338,13 @@ int main(int argc, char** argv) {
     }
 
     HANDLE single_instance_mtx = CreateMutexW(nullptr, FALSE, depthxr::kHostSingleInstanceMutexName);
-    if (single_instance_mtx && GetLastError() == ERROR_ALREADY_EXISTS) {
+    const DWORD mutex_err = GetLastError();
+    // An elevated host owns a mutex a normal host may not open, which is still another instance.
+    if (!single_instance_mtx && mutex_err == ERROR_ACCESS_DENIED) {
+        std::printf("[DepthXRHost] Another DepthXRHost instance is already running, started elevated or by another user. Exiting cleanly.\n");
+        return kExitOk;
+    }
+    if (single_instance_mtx && mutex_err == ERROR_ALREADY_EXISTS) {
         std::printf("[DepthXRHost] Another DepthXRHost instance is already running. Exiting cleanly.\n");
         CloseHandle(single_instance_mtx);
         return kExitOk;
@@ -315,10 +356,19 @@ int main(int argc, char** argv) {
         register_host_exe_path_in_registry();
     }
 
-    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    if (SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) == 0) {
+        std::fprintf(stderr, "[DepthXRHost] SetPriorityClass(HIGH_PRIORITY_CLASS) failed (err=%lu); frame pacing may stutter.\n",
+            GetLastError());
+    }
 
     constexpr int kHotkeyReconnectId = 1;
-    const bool global_hotkey_ok = (RegisterHotKey(nullptr, kHotkeyReconnectId, MOD_CONTROL | MOD_ALT, 'V') != FALSE);
+    bool global_hotkey_ok = false;
+    if (ctrl_alt_types_a_character('V')) {
+        std::printf("[DepthXRHost] Ctrl+Alt+V types a character on the active keyboard layout, so the global Return-to-3D hotkey is off. Use [C] here or F12 in the game.\n");
+    } else {
+        global_hotkey_ok = (RegisterHotKey(nullptr, kHotkeyReconnectId,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'V') != FALSE);
+    }
 
     if (start_minimized) {
         if (HWND cw = GetConsoleWindow()) {
@@ -371,6 +421,9 @@ int main(int argc, char** argv) {
     depthxr::FlipOverride live_flip_x = depthxr::FlipOverride::Auto;
     depthxr::FlipOverride live_flip_y = depthxr::FlipOverride::Auto;
     bool live_swap_eyes_toggle = false;
+    // What the backend reported it last used, so [X] and [Y] flip what the user is looking at.
+    bool effective_flip_x = false;
+    bool effective_flip_y = false;
 
     while (g_running.load(std::memory_order_acquire)) {
         bool local_reconnect_req = false;
@@ -384,6 +437,11 @@ int main(int argc, char** argv) {
 
         while (_kbhit()) {
             const int ch = _getch();
+            if (ch == 0x00 || ch == 0xE0) {
+                // Function, arrow and editing keys arrive as this prefix plus a scan code.
+                if (_kbhit()) _getch();
+                continue;
+            }
             if (ch == '+' || ch == '=') {
                 live_width_delta_m = std::clamp(live_width_delta_m + 0.20f, -2.0f, 3.5f);
                 std::printf("[DepthXRHost] Live Screen Width offset: %+.2f m\n", live_width_delta_m);
@@ -409,23 +467,11 @@ int main(int argc, char** argv) {
             } else if (ch == 'c' || ch == 'C') {
                 local_reconnect_req = true;
             } else if (ch == 'x' || ch == 'X') {
-                if (live_flip_x == depthxr::FlipOverride::Auto) {
-                    live_flip_x = (init_cfg.flip_x_override == depthxr::FlipOverride::Off)
-                        ? depthxr::FlipOverride::On : depthxr::FlipOverride::Off;
-                } else {
-                    live_flip_x = (live_flip_x == depthxr::FlipOverride::On)
-                        ? depthxr::FlipOverride::Off : depthxr::FlipOverride::On;
-                }
+                live_flip_x = effective_flip_x ? depthxr::FlipOverride::Off : depthxr::FlipOverride::On;
                 std::printf("[DepthXRHost] Live FlipX -> %s\n", live_flip_x == depthxr::FlipOverride::On ? "ON" : "OFF");
                 std::fflush(stdout);
             } else if (ch == 'y' || ch == 'Y') {
-                if (live_flip_y == depthxr::FlipOverride::Auto) {
-                    live_flip_y = (init_cfg.flip_y_override == depthxr::FlipOverride::Off)
-                        ? depthxr::FlipOverride::On : depthxr::FlipOverride::Off;
-                } else {
-                    live_flip_y = (live_flip_y == depthxr::FlipOverride::On)
-                        ? depthxr::FlipOverride::Off : depthxr::FlipOverride::On;
-                }
+                live_flip_y = effective_flip_y ? depthxr::FlipOverride::Off : depthxr::FlipOverride::On;
                 std::printf("[DepthXRHost] Live FlipY -> %s\n", live_flip_y == depthxr::FlipOverride::On ? "ON" : "OFF");
                 std::fflush(stdout);
             } else if (ch == 'e' || ch == 'E') {
@@ -595,6 +641,8 @@ int main(int argc, char** argv) {
             }
             depthxr::HeadsetTelemetry telemetry{};
             if (backend->submit_stereo_frame(submit_input, telemetry)) {
+                effective_flip_x = telemetry.effective_flip_x;
+                effective_flip_y = telemetry.effective_flip_y;
                 if (telemetry.session_active) {
                     submitted_xr_frames += 1;
                 }
@@ -660,5 +708,6 @@ int main(int argc, char** argv) {
         backend->shutdown();
     }
     consumer.shutdown();
+    g_shutdown_done.store(true, std::memory_order_release);
     return exit_code;
 }

@@ -45,6 +45,8 @@ struct HeadsetTelemetry {
     float measured_ipd_mm = 63.0f;
     float display_refresh_hz = 90.0f;
     float frame_time_ms = 0.0f;
+    bool effective_flip_x = false;
+    bool effective_flip_y = false;
     std::string runtime_name;
     std::string status_message;
 };
