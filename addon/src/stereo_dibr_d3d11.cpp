@@ -39,6 +39,10 @@ public:
         auto* raw_dev = reinterpret_cast<ID3D11Device*>(rs_device->get_native());
         if (!raw_dev) return false;
         device_ = raw_dev;
+        if (device_->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) {
+            return engine_start_failed("Direct3D 11",
+                "the game created its device below feature level 11_0, which the compute shaders need.");
+        }
         device_->GetImmediateContext(&context_);
 
         device_.As(&device5_);
@@ -64,7 +68,7 @@ public:
             !compile_stereo_cs("D3D11", "CS_TemporalInpaint", b_inpaint) ||
             !compile_stereo_cs("D3D11", "CS_DesktopPreview", b_prev) ||
             !compile_stereo_cs("D3D11", "CS_DownsampleAlign", b_align)) {
-            return false;
+            return engine_start_failed("Direct3D 11", "a shader did not compile.");
         }
 
         if (FAILED(device_->CreateComputeShader(b_prep->GetBufferPointer(), b_prep->GetBufferSize(), nullptr, &cs_prepare_)) ||
@@ -72,7 +76,7 @@ public:
             FAILED(device_->CreateComputeShader(b_inpaint->GetBufferPointer(), b_inpaint->GetBufferSize(), nullptr, &cs_inpaint_)) ||
             FAILED(device_->CreateComputeShader(b_prev->GetBufferPointer(), b_prev->GetBufferSize(), nullptr, &cs_preview_)) ||
             FAILED(device_->CreateComputeShader(b_align->GetBufferPointer(), b_align->GetBufferSize(), nullptr, &cs_align_))) {
-            return false;
+            return engine_start_failed("Direct3D 11", "the device rejected a compute shader.");
         }
 
         {
@@ -111,7 +115,7 @@ public:
         cb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         cb_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         if (FAILED(device_->CreateBuffer(&cb_desc, nullptr, &cb_))) {
-            return false;
+            return engine_start_failed("Direct3D 11", "the constant buffer could not be created.");
         }
 
         D3D11_SAMPLER_DESC samp_desc{};
@@ -121,7 +125,7 @@ public:
         samp_desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
         samp_desc.MaxLOD = D3D11_FLOAT32_MAX;
         if (FAILED(device_->CreateSamplerState(&samp_desc, &linear_sampler_))) {
-            return false;
+            return engine_start_failed("Direct3D 11", "the sampler state could not be created.");
         }
 
         if (device5_) {

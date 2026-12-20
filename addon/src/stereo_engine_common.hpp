@@ -67,6 +67,13 @@ inline bool is_rgba8_copy_compatible(DXGI_FORMAT fmt) noexcept {
            fmt == DXGI_FORMAT_R8G8B8A8_TYPELESS;
 }
 
+// Logs why an engine cannot start and returns false, so a failing step reads "return engine_start_failed(...)".
+inline bool engine_start_failed(const char* api_tag, const char* reason) {
+    const std::string msg = std::string("[DepthXR] The ") + api_tag + " stereo engine cannot start: " + reason;
+    reshade::log::message(reshade::log::level::error, msg.c_str());
+    return false;
+}
+
 inline bool compile_stereo_cs(
     const char* api_tag,
     const char* entry,
@@ -86,11 +93,11 @@ inline bool compile_stereo_cs(
         &out_blob,
         &errors);
     if (FAILED(hr)) {
-        if (errors) {
-            std::string msg = std::string("[DepthXR ") + api_tag + "] HLSL compile error in " + entry + ": " +
-                              static_cast<const char*>(errors->GetBufferPointer());
-            reshade::log::message(reshade::log::level::error, msg.c_str());
-        }
+        char hr_text[32] = {};
+        std::snprintf(hr_text, sizeof(hr_text), "HRESULT 0x%08lX", static_cast<unsigned long>(hr));
+        const std::string msg = std::string("[DepthXR ") + api_tag + "] HLSL compile error in " + entry + ": " +
+                                (errors ? static_cast<const char*>(errors->GetBufferPointer()) : hr_text);
+        reshade::log::message(reshade::log::level::error, msg.c_str());
         return false;
     }
     return true;

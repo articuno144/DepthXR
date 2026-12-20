@@ -35,6 +35,10 @@ struct AddonGlobalState {
     SharedMemoryMapping<SharedMemoryBlock> ipc;
 
     device* active_device = nullptr;
+    device* failed_device = nullptr;
+    effect_runtime* active_runtime = nullptr;
+    uint64_t active_runtime_area = 0;
+    uint32_t foreign_presents = 0;
     std::string active_api_name = "Unknown";
     std::string game_exe_name;
     std::string addon_dir;
@@ -344,6 +348,9 @@ void on_destroy_device(device* dev) {
     if (!dev) return;
     std::lock_guard<std::mutex> lock(g_state.mutex);
     g_state.depth_tracker.on_destroy_device(dev);
+    if (dev == g_state.failed_device) {
+        g_state.failed_device = nullptr;
+    }
     if (dev == g_state.active_device) {
         retire_published_frames();
         if (g_state.engine) {
@@ -411,31 +418,67 @@ bool on_clear_dsv(command_list* cmd_list, resource_view dsv, const float* depth,
     return false;
 }
 
-void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from_present) {
-    if (!runtime) return;
-    std::lock_guard<std::mutex> lock(g_state.mutex);
+// ReShade creates one effect runtime per swap chain. The engine follows a single one, taken to be
+// the game's 3D view: the largest back buffer on a supported device. A smaller one takes over only
+// after the current one has stopped presenting.
+constexpr uint32_t kForeignPresentsBeforeTakeover = 120;
 
+bool follow_runtime(effect_runtime* runtime) {
     device* dev = runtime->get_device();
-    if (!dev) return;
+    if (!dev || dev == g_state.failed_device) return false;
+    const auto api = dev->get_api();
+    if (api != device_api::d3d11 && api != device_api::d3d12) return false;
+
+    uint32_t width = 0, height = 0;
+    runtime->get_screenshot_width_and_height(&width, &height);
+    const uint64_t area = static_cast<uint64_t>(width) * height;
+
+    if (runtime == g_state.active_runtime) {
+        g_state.active_runtime_area = area;
+        g_state.foreign_presents = 0;
+        return true;
+    }
+    if (g_state.active_runtime != nullptr &&
+        area <= g_state.active_runtime_area &&
+        ++g_state.foreign_presents <= kForeignPresentsBeforeTakeover) {
+        return false;
+    }
+    g_state.active_runtime = runtime;
+    g_state.active_runtime_area = area;
+    g_state.foreign_presents = 0;
+    g_state.processed_in_finish_effects = false;
+    return true;
+}
+
+// The caller holds g_state.mutex and has checked that this is the followed runtime.
+void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from_present) {
+    device* dev = runtime->get_device();
     if (!g_state.engine || dev != g_state.active_device) {
-        const auto api = dev->get_api();
-        if (api != device_api::d3d11 && api != device_api::d3d12) return;
         if (g_state.engine) {
             retire_published_frames();
             g_state.engine->shutdown();
             g_state.engine.reset();
         }
+        g_state.active_device = nullptr;
+
+        const auto api = dev->get_api();
         auto eng = (api == device_api::d3d11)
             ? create_d3d11_stereo_engine()
             : create_d3d12_stereo_engine();
-        if (eng && eng->initialize(dev)) {
-            g_state.engine = std::move(eng);
-            g_state.active_device = dev;
-            g_state.active_api_name = api_to_string(api);
-            g_state.announced_texture_epoch = 0;
-        } else {
+        if (!eng || !eng->initialize(dev)) {
+            // Starting the engine compiles every shader, so a device that cannot run it is not
+            // tried again on each frame.
+            g_state.failed_device = dev;
+            g_state.active_runtime = nullptr;
+            reshade::log::message(reshade::log::level::error,
+                "[DepthXR] Stereo 3D stays off for this graphics device. The line above says why.");
+            set_toast("DepthXR cannot run on this game's graphics device. ReShade.log has the reason.", 10.0f);
             return;
         }
+        g_state.engine = std::move(eng);
+        g_state.active_device = dev;
+        g_state.active_api_name = api_to_string(api);
+        g_state.announced_texture_epoch = 0;
     }
 
     if (runtime->is_key_pressed(VK_F9)) {
@@ -603,15 +646,27 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
 }
 
 void on_reshade_finish_effects(effect_runtime* runtime, command_list* cmd_list, resource_view, resource_view) {
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    if (runtime != g_state.active_runtime) return;
     g_state.processed_in_finish_effects = true;
     run_stereo_frame(runtime, cmd_list, false);
 }
 
 void on_reshade_present(effect_runtime* runtime) {
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    if (!follow_runtime(runtime)) return;
     if (!g_state.processed_in_finish_effects) {
         run_stereo_frame(runtime, nullptr, true);
     }
     g_state.processed_in_finish_effects = false;
+}
+
+void on_destroy_effect_runtime(effect_runtime* runtime) {
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    if (runtime == g_state.active_runtime) {
+        g_state.active_runtime = nullptr;
+        g_state.processed_in_finish_effects = false;
+    }
 }
 
 void on_draw_overlay(effect_runtime*) {
@@ -715,6 +770,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpvReserved) {
             reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(on_clear_dsv);
             reshade::register_event<reshade::addon_event::reshade_finish_effects>(on_reshade_finish_effects);
             reshade::register_event<reshade::addon_event::reshade_present>(on_reshade_present);
+            reshade::register_event<reshade::addon_event::destroy_effect_runtime>(on_destroy_effect_runtime);
             reshade::register_event<reshade::addon_event::reshade_overlay>(on_reshade_hud_overlay);
             reshade::register_overlay("DepthXR", on_draw_overlay);
             break;
@@ -742,6 +798,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpvReserved) {
                 reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(on_clear_dsv);
                 reshade::unregister_event<reshade::addon_event::reshade_finish_effects>(on_reshade_finish_effects);
                 reshade::unregister_event<reshade::addon_event::reshade_present>(on_reshade_present);
+                reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(on_destroy_effect_runtime);
                 {
                     std::lock_guard<std::mutex> lock(g_state.mutex);
                     if (g_state.engine) {

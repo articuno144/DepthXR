@@ -52,11 +52,11 @@ public:
 
         for (uint32_t i = 0; i < kRingSlots; ++i) {
             if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmd_alloc_[i])))) {
-                return false;
+                return engine_start_failed("Direct3D 12", "a command allocator could not be created.");
             }
         }
         if (FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmd_alloc_[0].Get(), nullptr, IID_PPV_ARGS(&cmd_list_)))) {
-            return false;
+            return engine_start_failed("Direct3D 12", "the command list could not be created.");
         }
         cmd_list_->Close();
 
@@ -65,7 +65,7 @@ public:
         hd.NumDescriptors = kDescHeapSize;
         hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (FAILED(device_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&desc_heap_)))) {
-            return false;
+            return engine_start_failed("Direct3D 12", "the descriptor heap could not be created.");
         }
         desc_stride_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
@@ -114,7 +114,7 @@ public:
         ComPtr<ID3DBlob> rs_blob, rs_err;
         if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, &rs_err)) ||
             FAILED(device_->CreateRootSignature(0, rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(), IID_PPV_ARGS(&root_sig_)))) {
-            return false;
+            return engine_start_failed("Direct3D 12", "the root signature could not be created.");
         }
 
         auto make_pso = [&](const char* entry, ComPtr<ID3D12PipelineState>& out_pso) -> bool {
@@ -131,7 +131,7 @@ public:
             !make_pso("CS_TemporalInpaint", pso_inpaint_) ||
             !make_pso("CS_DesktopPreview", pso_preview_) ||
             !make_pso("CS_DownsampleAlign", pso_align_)) {
-            return false;
+            return engine_start_failed("Direct3D 12", "a compute pipeline could not be built.");
         }
 
         if (create_tex2d(DepthAligner::kGridWidth, DepthAligner::kGridHeight, DXGI_FORMAT_R8G8_UNORM,
@@ -169,22 +169,23 @@ public:
         cb_rd.MipLevels = 1;
         cb_rd.SampleDesc.Count = 1;
         cb_rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (FAILED(device_->CreateCommittedResource(&upload_hp, D3D12_HEAP_FLAG_NONE, &cb_rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&cb_upload_)))) {
-            return false;
-        }
-        if (FAILED(cb_upload_->Map(0, nullptr, reinterpret_cast<void**>(&cb_mapped_)))) {
-            return false;
+        if (FAILED(device_->CreateCommittedResource(&upload_hp, D3D12_HEAP_FLAG_NONE, &cb_rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&cb_upload_))) ||
+            FAILED(cb_upload_->Map(0, nullptr, reinterpret_cast<void**>(&cb_mapped_)))) {
+            return engine_start_failed("Direct3D 12", "the constant buffer could not be created.");
         }
 
-        if (FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&shared_fence_)))) {
-            return false;
-        }
         HANDLE h_fence = nullptr;
-        if (FAILED(device_->CreateSharedHandle(shared_fence_.Get(), nullptr, GENERIC_ALL, nullptr, &h_fence))) {
-            return false;
+        if (FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&shared_fence_))) ||
+            FAILED(device_->CreateSharedHandle(shared_fence_.Get(), nullptr, GENERIC_ALL, nullptr, &h_fence))) {
+            return engine_start_failed("Direct3D 12", "the shared fence could not be created.");
         }
         fence_handle_.reset(h_fence);
+        // ID3D12Fence::SetEventOnCompletion with a null event blocks until the fence is reached,
+        // so every wait in this engine relies on the event existing.
         fence_event_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        if (!fence_event_) {
+            return engine_start_failed("Direct3D 12", "the fence event could not be created.");
+        }
 
         initialized_ = true;
         reshade::log::message(reshade::log::level::info, "[DepthXR] D3D12 Stereo DIBR engine initialized.");
