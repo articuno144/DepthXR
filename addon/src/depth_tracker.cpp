@@ -3,10 +3,20 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <tuple>
 
 namespace depthxr {
 
 using namespace reshade::api;
+
+namespace {
+
+// A snapshot can still be referenced by a command list that is in flight or was recorded ahead of
+// time, so it is freed only after this many presents without use. The ReShade Generic Depth add-on
+// delays the destruction of its backup textures by the same amount.
+constexpr uint32_t kSnapshotIdleFramesBeforeDestroy = 50;
+
+}
 
 bool DepthTracker::is_float_depth_format(format fmt) noexcept {
     switch (fmt) {
@@ -44,8 +54,9 @@ void DepthTracker::on_init_resource(
     if (desc.type != resource_type::texture_2d) return;
     if ((desc.usage & resource_usage::depth_stencil) == resource_usage::undefined) return;
     if (desc.texture.width < 320 || desc.texture.height < 200) return;
+    if (desc.texture.depth_or_layers != 1 || desc.texture.levels != 1) return;
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     auto& entry = resources_[res.handle];
     entry.owner = dev;
     entry.width = desc.texture.width;
@@ -56,26 +67,39 @@ void DepthTracker::on_init_resource(
 
 void DepthTracker::on_destroy_resource(device*, resource res) {
     if (res.handle == 0) return;
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     resources_.erase(res.handle);
     if (manual_override_.handle == res.handle) {
         manual_override_ = { 0 };
     }
-    if (snapshot_source_handle_ == res.handle) {
-        snapshot_source_handle_ = 0;
-        snapshot_valid_this_frame_ = false;
+    if (snapshot_target_handle_ == res.handle) {
+        snapshot_target_handle_ = 0;
+    }
+    if (snapshot_.source_handle == res.handle) {
+        snapshot_ = {};
     }
 }
 
 void DepthTracker::on_destroy_device(device* dev) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (snapshot_owner_ == dev) {
-        destroy_snapshot_resource(dev);
+    std::lock_guard lock(mutex_);
+    for (auto it = snapshot_pool_.begin(); it != snapshot_pool_.end(); ) {
+        if (it->owner == dev) {
+            dev->destroy_resource(it->resource);
+            it = snapshot_pool_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (snapshot_.owner == dev) {
+        snapshot_ = {};
     }
     for (auto it = resources_.begin(); it != resources_.end(); ) {
         if (it->second.owner == dev) {
             if (manual_override_.handle == it->first) {
                 manual_override_ = { 0 };
+            }
+            if (snapshot_target_handle_ == it->first) {
+                snapshot_target_handle_ = 0;
             }
             it = resources_.erase(it);
         } else {
@@ -84,6 +108,14 @@ void DepthTracker::on_destroy_device(device* dev) {
     }
     cmd_bound_dsv_.clear();
     cmd_bound_vp_.clear();
+}
+
+void DepthTracker::on_command_list_reset(command_list* cmd_list) {
+    if (!cmd_list) return;
+    const uint64_t cmd_key = cmd_list->get_native();
+    std::lock_guard lock(mutex_);
+    cmd_bound_dsv_.erase(cmd_key);
+    cmd_bound_vp_.erase(cmd_key);
 }
 
 void DepthTracker::on_bind_render_targets_and_depth_stencil(
@@ -95,7 +127,7 @@ void DepthTracker::on_bind_render_targets_and_depth_stencil(
     if (!cmd_list) return;
     const uint64_t cmd_key = cmd_list->get_native();
     if (dsv.handle == 0) {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         cmd_bound_dsv_.erase(cmd_key);
         return;
     }
@@ -104,7 +136,7 @@ void DepthTracker::on_bind_render_targets_and_depth_stencil(
     if (!dev) return;
     const resource res = dev->get_resource_from_view(dsv);
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     if (res.handle != 0 && resources_.find(res.handle) != resources_.end()) {
         cmd_bound_dsv_[cmd_key] = res.handle;
     } else {
@@ -142,7 +174,7 @@ void DepthTracker::on_bind_viewports(
     const viewport& vp = viewports[0];
     if (vp.width < 64.0f || vp.height < 64.0f) return;
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     TrackedViewport tv{};
     tv.x = vp.x;
     tv.y = vp.y;
@@ -156,7 +188,7 @@ void DepthTracker::on_draw(command_list* cmd_list, uint32_t vertices, uint32_t i
     if (!cmd_list) return;
     const uint64_t cmd_key = cmd_list->get_native();
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     auto it_cmd = cmd_bound_dsv_.find(cmd_key);
     if (it_cmd == cmd_bound_dsv_.end()) return;
 
@@ -181,49 +213,33 @@ void DepthTracker::on_draw(command_list* cmd_list, uint32_t vertices, uint32_t i
     }
 }
 
-void DepthTracker::ensure_snapshot_resource(
+DepthTracker::SnapshotTexture* DepthTracker::acquire_snapshot_texture(
     device* dev,
     uint32_t width,
     uint32_t height,
     format fmt)
 {
-    const format target_fmt = to_typeless_depth_format(fmt);
-    if (snapshot_res_.handle != 0 &&
-        snapshot_owner_ == dev &&
-        snapshot_width_ == width &&
-        snapshot_height_ == height &&
-        snapshot_format_ == target_fmt) {
-        return;
+    const format typeless_fmt = to_typeless_depth_format(fmt);
+    for (SnapshotTexture& tex : snapshot_pool_) {
+        if (tex.owner == dev && tex.width == width && tex.height == height && tex.format == typeless_fmt) {
+            return &tex;
+        }
     }
 
-    destroy_snapshot_resource(snapshot_owner_ ? snapshot_owner_ : dev);
-
-    resource_desc desc(
+    SnapshotTexture tex;
+    const resource_desc desc(
         width, height, 1, 1,
-        target_fmt, 1,
+        typeless_fmt, 1,
         memory_heap::default_,
         resource_usage::shader_resource | resource_usage::copy_dest);
-    if (dev->create_resource(desc, nullptr, resource_usage::copy_dest, &snapshot_res_)) {
-        snapshot_owner_ = dev;
-        snapshot_width_ = width;
-        snapshot_height_ = height;
-        snapshot_format_ = target_fmt;
+    if (!dev->create_resource(desc, nullptr, resource_usage::copy_dest, &tex.resource)) {
+        return nullptr;
     }
-}
-
-void DepthTracker::destroy_snapshot_resource(device* dev) {
-    if (dev && snapshot_res_.handle != 0 && (snapshot_owner_ == nullptr || snapshot_owner_ == dev)) {
-        dev->destroy_resource(snapshot_res_);
-    }
-    snapshot_owner_ = nullptr;
-    snapshot_res_ = { 0 };
-    snapshot_width_ = 0;
-    snapshot_height_ = 0;
-    snapshot_format_ = format::unknown;
-    snapshot_draw_calls_ = 0;
-    snapshot_vertices_ = 0;
-    snapshot_source_handle_ = 0;
-    snapshot_valid_this_frame_ = false;
+    tex.owner = dev;
+    tex.width = width;
+    tex.height = height;
+    tex.format = typeless_fmt;
+    return &snapshot_pool_.emplace_back(tex);
 }
 
 void DepthTracker::on_clear_depth_stencil_view(
@@ -238,31 +254,35 @@ void DepthTracker::on_clear_depth_stencil_view(
     const resource res = dev->get_resource_from_view(dsv);
     if (res.handle == 0) return;
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     auto it = resources_.find(res.handle);
     if (it == resources_.end()) return;
 
     TrackedResource& tr = it->second;
 
-    // Copy-before-clear: if a meaningful 3D scene was rendered into this non-MSAA depth buffer
-    // and now the engine is clearing it (e.g., before HUD/viewmodel/secondary camera), preserve it!
+    // A game may clear the scene depth mid-frame, before it draws the HUD, a view model or a second
+    // camera. Only the buffer chosen in the previous frame is copied, so the snapshot texture keeps
+    // one size instead of being rebuilt for every buffer that gets cleared.
     if (tr.sample_count == 1 && tr.draw_calls >= 6 && tr.vertices >= 300) {
-        if (!snapshot_valid_this_frame_ ||
-            tr.draw_calls > snapshot_draw_calls_ ||
-            (tr.draw_calls == snapshot_draw_calls_ && tr.vertices > snapshot_vertices_))
-        {
-            ensure_snapshot_resource(dev, tr.width, tr.height, tr.format);
-            if (snapshot_res_.handle != 0) {
+        const bool richer_than_snapshot =
+            snapshot_.texture.handle == 0 ||
+            tr.draw_calls > snapshot_.draw_calls ||
+            (tr.draw_calls == snapshot_.draw_calls && tr.vertices > snapshot_.vertices);
+        if (res.handle == snapshot_target_handle_ && richer_than_snapshot) {
+            if (SnapshotTexture* tex = acquire_snapshot_texture(dev, tr.width, tr.height, tr.format)) {
                 cmd_list->barrier(res, resource_usage::depth_stencil_write, resource_usage::copy_source);
-                cmd_list->copy_resource(res, snapshot_res_);
+                cmd_list->copy_resource(res, tex->resource);
                 cmd_list->barrier(res, resource_usage::copy_source, resource_usage::depth_stencil_write);
+                tex->idle_frames = 0;
 
-                snapshot_draw_calls_ = tr.draw_calls;
-                snapshot_vertices_ = tr.vertices;
-                snapshot_source_handle_ = res.handle;
-                snapshot_valid_this_frame_ = true;
-                snapshot_vp_ = tr.dominant_vp.valid ? tr.dominant_vp : tr.last_draw_vp;
-                snapshot_reversed_z_ = tr.has_clear_depth
+                snapshot_.owner = dev;
+                snapshot_.texture = tex->resource;
+                snapshot_.format = tex->format;
+                snapshot_.source_handle = res.handle;
+                snapshot_.draw_calls = tr.draw_calls;
+                snapshot_.vertices = tr.vertices;
+                snapshot_.vp = tr.dominant_vp.valid ? tr.dominant_vp : tr.last_draw_vp;
+                snapshot_.reversed_z = tr.has_clear_depth
                     ? (tr.last_clear_depth < 0.5f)
                     : is_float_depth_format(tr.format);
             }
@@ -288,7 +308,7 @@ SelectedDepthResult DepthTracker::select_best_and_reset_frame(
     uint32_t target_width,
     uint32_t target_height)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
 
     SelectedDepthResult best{};
     const double target_aspect = (target_height > 0)
@@ -298,20 +318,37 @@ SelectedDepthResult DepthTracker::select_best_and_reset_frame(
     last_candidates_.clear();
     double best_score = -1.0;
 
-    // Collect device-level sibling clear-depth consensus for engines (like Journey) that clear
-    // a secondary/previous depth target via ClearDepthStencilView and clear the main depth via
-    // a fullscreen quad draw (so main buffer has has_clear_depth == false).
-    bool device_has_clear_hint = false;
-    bool device_clear_reversed_z = true;
+    const auto aspect_diff_to_target = [target_aspect](const TrackedResource& tr) {
+        const double aspect = (tr.height > 0)
+            ? static_cast<double>(tr.width) / static_cast<double>(tr.height)
+            : 1.0;
+        return std::abs(aspect - target_aspect);
+    };
+
+    // Some engines (Journey is one) clear the main depth buffer with a fullscreen draw, which leaves
+    // no clear value to read. A sibling of the same shape that is cleared normally tells which
+    // depth convention the game uses. The busiest sibling wins so the answer is the same every run.
+    bool has_sibling_hint = false;
+    bool sibling_reversed_z = true;
+    std::tuple<uint32_t, uint64_t, uint64_t> sibling_rank{};
     for (const auto& kv : resources_) {
         const TrackedResource& tr = kv.second;
         if (dev && tr.owner && tr.owner != dev) continue;
-        if (tr.has_clear_depth && tr.width >= target_width / 2 && tr.height >= target_height / 2) {
-            device_has_clear_hint = true;
-            device_clear_reversed_z = (tr.last_clear_depth < 0.5f);
-            break;
+        if (!tr.has_clear_depth) continue;
+        if (tr.width < target_width / 2 || tr.height < target_height / 2) continue;
+        if (aspect_diff_to_target(tr) >= 0.05) continue;
+        const std::tuple<uint32_t, uint64_t, uint64_t> rank(
+            std::max(tr.draw_calls, tr.pre_clear_draw_calls),
+            static_cast<uint64_t>(tr.width) * tr.height,
+            ~kv.first);
+        if (!has_sibling_hint || rank > sibling_rank) {
+            has_sibling_hint = true;
+            sibling_rank = rank;
+            sibling_reversed_z = (tr.last_clear_depth < 0.5f);
         }
     }
+
+    uint64_t best_handle = 0;
 
     for (auto& kv : resources_) {
         const uint64_t handle = kv.first;
@@ -327,10 +364,7 @@ SelectedDepthResult DepthTracker::select_best_and_reset_frame(
             continue;
         }
 
-        const double aspect = (tr.height > 0)
-            ? static_cast<double>(tr.width) / static_cast<double>(tr.height)
-            : 1.0;
-        const double aspect_diff = std::abs(aspect - target_aspect);
+        const double aspect_diff = aspect_diff_to_target(tr);
 
         double score = 0.0;
         if (tr.sample_count > 1) {
@@ -370,7 +404,7 @@ SelectedDepthResult DepthTracker::select_best_and_reset_frame(
         info.clear_count = tr.clear_count;
         info.last_clear_depth = tr.last_clear_depth;
         info.has_clear_depth = tr.has_clear_depth;
-        info.has_snapshot_copy = (snapshot_valid_this_frame_ && snapshot_source_handle_ == handle);
+        info.has_snapshot_copy = (snapshot_.texture.handle != 0 && snapshot_.source_handle == handle);
         info.viewport_x = eff_vp.valid ? eff_vp.x : 0.0f;
         info.viewport_y = eff_vp.valid ? eff_vp.y : 0.0f;
         info.viewport_w = eff_vp.valid ? eff_vp.w : static_cast<float>(tr.width);
@@ -381,29 +415,29 @@ SelectedDepthResult DepthTracker::select_best_and_reset_frame(
         const bool is_override = (manual_override_.handle != 0 && manual_override_.handle == handle);
         if (is_override || (manual_override_.handle == 0 && score > best_score && tr.sample_count == 1 && eff_draws >= 4)) {
             best_score = is_override ? 1e9 : score;
+            best_handle = handle;
             const bool use_snapshot =
-                snapshot_valid_this_frame_ &&
-                snapshot_owner_ == dev &&
-                snapshot_source_handle_ == handle &&
-                (tr.draw_calls < snapshot_draw_calls_ / 2 || tr.draw_calls < 4);
+                snapshot_.texture.handle != 0 &&
+                snapshot_.owner == dev &&
+                snapshot_.source_handle == handle &&
+                (tr.draw_calls < snapshot_.draw_calls / 2 || tr.draw_calls < 4);
 
-            const TrackedViewport chosen_vp = (use_snapshot && snapshot_vp_.valid) ? snapshot_vp_ : eff_vp;
-            best.resource = use_snapshot ? snapshot_res_ : resource{ handle };
+            const TrackedViewport chosen_vp = (use_snapshot && snapshot_.vp.valid) ? snapshot_.vp : eff_vp;
+            best.resource = use_snapshot ? snapshot_.texture : resource{ handle };
             best.width = tr.width;
             best.height = tr.height;
-            best.sample_count = tr.sample_count;
-            best.format = use_snapshot ? snapshot_format_ : tr.format;
+            best.format = use_snapshot ? snapshot_.format : tr.format;
             best.from_clear_snapshot = use_snapshot;
-            best.draw_calls = use_snapshot ? snapshot_draw_calls_ : eff_draws;
+            best.draw_calls = use_snapshot ? snapshot_.draw_calls : eff_draws;
             best.viewport_x = chosen_vp.valid ? chosen_vp.x : 0.0f;
             best.viewport_y = chosen_vp.valid ? chosen_vp.y : 0.0f;
             best.viewport_w = chosen_vp.valid ? chosen_vp.w : static_cast<float>(tr.width);
             best.viewport_h = chosen_vp.valid ? chosen_vp.h : static_cast<float>(tr.height);
             best.detected_reversed_z = use_snapshot
-                ? snapshot_reversed_z_
+                ? snapshot_.reversed_z
                 : (tr.has_clear_depth
                     ? (tr.last_clear_depth < 0.5f)
-                    : (device_has_clear_hint ? device_clear_reversed_z : is_float_depth_format(tr.format)));
+                    : (has_sibling_hint ? sibling_reversed_z : is_float_depth_format(tr.format)));
         }
 
         tr.draw_calls = 0;
@@ -422,9 +456,16 @@ SelectedDepthResult DepthTracker::select_best_and_reset_frame(
             return a.score > b.score;
         });
 
-    snapshot_valid_this_frame_ = false;
-    snapshot_draw_calls_ = 0;
-    snapshot_vertices_ = 0;
+    snapshot_target_handle_ = best_handle;
+    snapshot_ = {};
+    for (auto it = snapshot_pool_.begin(); it != snapshot_pool_.end(); ) {
+        if (++it->idle_frames > kSnapshotIdleFramesBeforeDestroy) {
+            it->owner->destroy_resource(it->resource);
+            it = snapshot_pool_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 
     if (best.resource.handle != 0) {
         char buf[128] = {};
@@ -443,17 +484,17 @@ SelectedDepthResult DepthTracker::select_best_and_reset_frame(
 }
 
 std::vector<DepthCandidateInfo> DepthTracker::get_last_frame_candidates() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     return last_candidates_;
 }
 
 void DepthTracker::set_manual_override(resource res) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     manual_override_ = res;
 }
 
 resource DepthTracker::get_manual_override() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     return manual_override_;
 }
 

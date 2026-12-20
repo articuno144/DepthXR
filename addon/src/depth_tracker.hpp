@@ -33,7 +33,6 @@ struct SelectedDepthResult {
     reshade::api::resource resource = { 0 };
     uint32_t width = 0;
     uint32_t height = 0;
-    uint32_t sample_count = 1;
     reshade::api::format format = reshade::api::format::unknown;
     bool detected_reversed_z = true;
     bool from_clear_snapshot = false;
@@ -62,6 +61,9 @@ public:
         reshade::api::resource resource);
 
     void on_destroy_device(reshade::api::device* device);
+
+    // A reset or destroyed command list has nothing bound any more.
+    void on_command_list_reset(reshade::api::command_list* cmd_list);
 
     void on_bind_render_targets_and_depth_stencil(
         reshade::api::command_list* cmd_list,
@@ -128,30 +130,43 @@ private:
         TrackedViewport dominant_vp{};
     };
 
-    void ensure_snapshot_resource(
+    struct SnapshotTexture {
+        reshade::api::device* owner = nullptr;
+        reshade::api::resource resource = { 0 };
+        uint32_t width = 0;
+        uint32_t height = 0;
+        reshade::api::format format = reshade::api::format::unknown;
+        uint32_t idle_frames = 0;
+    };
+
+    // The copy of the selected depth buffer taken before the game cleared it in this frame.
+    struct FrameSnapshot {
+        reshade::api::device* owner = nullptr;
+        reshade::api::resource texture = { 0 };
+        reshade::api::format format = reshade::api::format::unknown;
+        uint64_t source_handle = 0;
+        uint32_t draw_calls = 0;
+        uint64_t vertices = 0;
+        TrackedViewport vp{};
+        bool reversed_z = true;
+    };
+
+    SnapshotTexture* acquire_snapshot_texture(
         reshade::api::device* device,
         uint32_t width,
         uint32_t height,
         reshade::api::format format);
 
-    void destroy_snapshot_resource(reshade::api::device* device);
-
-    mutable std::mutex mutex_;
+    // Recursive because Direct3D 11 may flush its deletion pool inside any device call made under
+    // this lock, which runs on_destroy_resource on the same thread.
+    mutable std::recursive_mutex mutex_;
     std::unordered_map<uint64_t, TrackedResource> resources_;
     std::unordered_map<uint64_t, uint64_t> cmd_bound_dsv_;
     std::unordered_map<uint64_t, TrackedViewport> cmd_bound_vp_;
 
-    reshade::api::device* snapshot_owner_ = nullptr;
-    reshade::api::resource snapshot_res_ = { 0 };
-    uint32_t snapshot_width_ = 0;
-    uint32_t snapshot_height_ = 0;
-    reshade::api::format snapshot_format_ = reshade::api::format::unknown;
-    uint32_t snapshot_draw_calls_ = 0;
-    uint64_t snapshot_vertices_ = 0;
-    uint64_t snapshot_source_handle_ = 0;
-    bool snapshot_valid_this_frame_ = false;
-    bool snapshot_reversed_z_ = true;
-    TrackedViewport snapshot_vp_{};
+    std::vector<SnapshotTexture> snapshot_pool_;
+    FrameSnapshot snapshot_;
+    uint64_t snapshot_target_handle_ = 0;
 
     reshade::api::resource manual_override_ = { 0 };
     std::vector<DepthCandidateInfo> last_candidates_;

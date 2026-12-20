@@ -378,11 +378,25 @@ bool on_draw_indexed(command_list* cmd_list, uint32_t index_count, uint32_t inst
     return false;
 }
 
+// The vertex count of an indirect or mesh shader draw is not known on the CPU, so each one counts
+// as a small batch. ReShade reports ExecuteIndirect with a compound command signature as unknown,
+// which is how GPU-driven renderers submit their scene.
+constexpr uint32_t kAssumedVerticesPerOpaqueDraw = 64u;
+
 bool on_draw_indirect(command_list* cmd_list, indirect_command type, resource, uint64_t, uint32_t draw_count, uint32_t) {
-    if (type == indirect_command::draw || type == indirect_command::draw_indexed) {
-        g_state.depth_tracker.on_draw(cmd_list, std::max(draw_count, 1u) * 64u, 1u);
+    if (type != indirect_command::dispatch && type != indirect_command::dispatch_rays) {
+        g_state.depth_tracker.on_draw(cmd_list, std::max(draw_count, 1u) * kAssumedVerticesPerOpaqueDraw, 1u);
     }
     return false;
+}
+
+bool on_dispatch_mesh(command_list* cmd_list, uint32_t, uint32_t, uint32_t) {
+    g_state.depth_tracker.on_draw(cmd_list, kAssumedVerticesPerOpaqueDraw, 1u);
+    return false;
+}
+
+void on_command_list_reset(command_list* cmd_list) {
+    g_state.depth_tracker.on_command_list_reset(cmd_list);
 }
 
 void on_bind_viewports(command_list* cmd_list, uint32_t first, uint32_t count, const viewport* viewports) {
@@ -691,6 +705,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpvReserved) {
             reshade::register_event<reshade::addon_event::draw>(on_draw);
             reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
             reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(on_draw_indirect);
+            reshade::register_event<reshade::addon_event::dispatch_mesh>(on_dispatch_mesh);
+            reshade::register_event<reshade::addon_event::reset_command_list>(on_command_list_reset);
+            reshade::register_event<reshade::addon_event::destroy_command_list>(on_command_list_reset);
             reshade::register_event<reshade::addon_event::bind_viewports>(on_bind_viewports);
             reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(on_clear_dsv);
             reshade::register_event<reshade::addon_event::reshade_finish_effects>(on_reshade_finish_effects);
@@ -716,6 +733,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpvReserved) {
                 reshade::unregister_event<reshade::addon_event::draw>(on_draw);
                 reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
                 reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(on_draw_indirect);
+                reshade::unregister_event<reshade::addon_event::dispatch_mesh>(on_dispatch_mesh);
+                reshade::unregister_event<reshade::addon_event::reset_command_list>(on_command_list_reset);
+                reshade::unregister_event<reshade::addon_event::destroy_command_list>(on_command_list_reset);
                 reshade::unregister_event<reshade::addon_event::bind_viewports>(on_bind_viewports);
                 reshade::unregister_event<reshade::addon_event::clear_depth_stencil_view>(on_clear_dsv);
                 reshade::unregister_event<reshade::addon_event::reshade_finish_effects>(on_reshade_finish_effects);
