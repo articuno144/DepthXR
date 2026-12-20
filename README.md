@@ -27,13 +27,16 @@ DepthXR turns ordinary 2D DirectX 11 and DirectX 12 PC games into crisp, low-lat
 ### 3. *It Takes Two* — Deep 3D Foreground/Background Separation (Unreal Engine 4 DX11, `58.0 px` stereo span)
 ![It Takes Two Stereo 3D Showcase](docs/validation_assets/It_Takes_Two_UE4_DX11.png)
 
+### 4. *Journey* — Continuous Dynamic Lens Auto-Alignment (Custom DX11, Standard-Z, `83.5 px` stereo span)
+![Journey Stereo 3D Showcase](docs/validation_assets/Journey_DX11_Stereo.jpg)
+
 ---
 
 ## Key Highlights
 
 - **Single-Pass GPU Stereo 3D (`DepthXR.addon64`)**:
   - Native C++ ReShade 6.x Add-on supporting both **DirectX 11** and **DirectX 12** (64-bit).
-  - Automatic hardware depth-buffer discovery with **Reversed-Z / Standard-Z auto-detection**, mid-frame **copy-before-clear** depth preservation (recovering cleared scene depth on D3D11/D3D12 engines), **2D menu/splash auto-flatness**, and **near-clip HUD protection**.
+  - Automatic hardware depth-buffer discovery with **3-tier Reversed-Z / Standard-Z auto-detection**, **active sub-viewport UV tracking** (DRS/FSR), **continuous adaptive Color-to-Depth UV alignment** (auto-tracks dynamic FOV radial lens distortion and overscan crops in disparity space while locking 1:1 games with zero false positives), mid-frame **copy-before-clear** depth preservation, **2D menu/splash auto-flatness**, and **near-clip HUD protection**.
   - 4-pass HLSL Compute Shader (`cs_5_0`) pipeline featuring **LDS-cached fused dual-eye continuous-surface epipolar warping** (`[64, 1, 1]` on-chip SRAM tile caching), **2D isotropic + alpha-matting fur/hair/glass foreground dilation**, **background-edge fringe decontamination**, and **multi-layer-aware 2D zero-comb disocclusion inpainting**.
   - Ultra-low GPU overhead: **`~1.78 ms`** total across all 3 stereo passes at full native **4K (`3840x2160` per eye)** on an NVIDIA GeForce RTX 5090.
 - **Zero-Copy Triple-Buffered Cross-Process GPU IPC (`Local\DepthXR_IPC_v1`)**:
@@ -153,8 +156,9 @@ DepthXR has been verified end-to-end across **3 distinct commercial PC games** s
 | Game | Engine & API | Per-Eye Resolution | Depth Capture Mode | Add-on GPU Time | Measured Stereo Disparity Span | Stereo Patch NCC | OpenXR Layer | Status |
 | :--- | :--- | :---: | :--- | :---: | :---: | :---: | :--- | :---: |
 | **It Takes Two** | Unreal Engine 4 (DX11) | `1920x1080` | `2400x1352` Reversed-Z (31 draws) | `0.18 – 0.54 ms` @ 160 FPS | **`58.0 px`** (`-48` to `+10 px`) | `0.8061` | `XR_KHR_composition_layer_cylinder` | **PASS** |
-| **Before Your Eyes** | Unity 3D (DX11) | **`3840x2160` (4K)** | `3840x2160` Reversed-Z (61 draws) | `0.21 – 0.35 ms` @ 156 FPS | **`84.0 px`** (`-48` to `+36 px`) | `0.9123` | `XR_KHR_composition_layer_cylinder` | **PASS** |
+| **Before Your Eyes** | Unity 3D (DX11) | **`3840x2160` (4K)** | `3840x2160` Reversed-Z (61 draws, `Aligned 1:1`) | `0.21 – 0.35 ms` @ 156 FPS | **`84.0 px`** (`-48` to `+36 px`) | `0.9123` | `XR_KHR_composition_layer_cylinder` | **PASS** |
 | **Terra Nil** | Unity 3D (**DX12**) | `1920x1080` | `1920x1080` Reversed-Z (**pre-clear copy**, 120 draws) | `0.09 – 0.13 ms` @ 163 FPS | **`68.0 px`** (`-48` to `+20 px`) | `0.9287` | `XR_KHR_composition_layer_cylinder` | **PASS** |
+| **Journey** | Custom Engine (DX11) | `1920x1080` | `1920x1080` **Standard-Z** (**adaptive barrel lens `0.894/+0.078 -> 0.943/+0.054`**) | `< 0.50 ms` @ 60 FPS | **`83.5 px`** (`-37` to `+47 px`) | Verified 200% zoom | `XrCompositionLayerQuad` | **PASS** |
 
 Full verification methodology, hardware details, and 2x2 visual contact sheets (Left Eye | Right Eye / Red-Cyan Anaglyph | Disparity Heatmap) are documented in [docs/VALIDATION_REPORT.md](docs/VALIDATION_REPORT.md).
 
@@ -178,7 +182,7 @@ ctest --test-dir build --output-on-failure
 Build outputs are placed cleanly in `build/bin/`:
 - `DepthXR.addon64` — ReShade 6.x Stereo 3D Add-on (D3D11 + D3D12)
 - `DepthXRHost.exe` — Standalone OpenXR Companion Host (statically linked with Khronos OpenXR Loader)
-- `depthxr_tests.exe` — 19-assertion unit + real-GPU D3D11/D3D12 interop & HLSL compute test suite
+- `depthxr_tests.exe` — 32-assertion unit + real-GPU D3D11/D3D12 interop, HLSL compute, and adaptive depth-alignment test suite
 - `depthxr_mock_openxr.dll` + `depthxr_mock_openxr.json` — Headless Khronos OpenXR 1.0 loopback runtime for E2E testing
 
 ---

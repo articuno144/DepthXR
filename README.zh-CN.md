@@ -27,13 +27,16 @@ DepthXR 能够把普通的 2D DirectX 11 / DirectX 12 PC 游戏实时转化为�
 ### 3. 《双人成行 (It Takes Two)》— 强景深前景/背景分离（Unreal Engine 4 DX11，视差跨度 `58.0 px`）
 ![双人成行双目 3D 效果](docs/validation_assets/It_Takes_Two_UE4_DX11.png)
 
+### 4. 《风之旅人 (Journey)》— 动态后处理镜头畸变实时自动对齐（自研 DX11，Standard-Z，视差跨度 `83.5 px`）
+![风之旅人双目 3D 效果](docs/validation_assets/Journey_DX11_Stereo.jpg)
+
 ---
 
 ## 核心特性
 
 - **单通道 GPU 立体 3D 合成插件（`DepthXR.addon64`）**：
   - 原生 C++ ReShade 6.x Add-on，同时支持 64 位 **DirectX 11** 与 **DirectX 12** 游戏。
-  - 自动发现硬件深度缓冲（Depth Buffer）：支持 **Reversed-Z / Standard-Z 自动识别**、帧中 **Copy-Before-Clear 清除前深度快照**（自动抢救 D3D11/D3D12 引擎在清屏前清空的主场景深度）、**2D 菜单/片头自动保持平面防畸变**，以及 **近裁剪面 HUD/UI 保护**。
+  - 自动发现硬件深度缓冲（Depth Buffer）：支持**三层 Reversed-Z / Standard-Z 自动判定**、**活跃子视口 UV 自动追踪**（兼容 DRS/FSR）、**视差空间自适应深度-画面持续对齐**（自动追踪随相机视场角变化的桶形/枕形镜头畸变与过扫描裁剪，对常规 1:1 游戏零误触发）、帧中 **Copy-Before-Clear 清除前深度快照**、**2D 菜单/片头自动保持平面**，以及**近裁剪面 HUD/UI 保护**。
   - 四阶段 HLSL Compute Shader（`cs_5_0`）管线：采用 **LDS 片上共享内存双眼融合解析视差映射**（`[64, 1, 1]` 扫描线瓦片缓存）、**2D 各向同性 + Alpha-Matting 毛发/镜片前景吸附**、**空洞外缘去污染（消除脱落毛发/散景/Bloom 鬼影）**，以及**多层感知 2D 零梳齿空洞修补**。
   - 极低 GPU 开销：在 NVIDIA GeForce RTX 5090 上即使跑满**单眼原生 4K（`3840x2160`）**，三阶段立体合成总耗时也仅需 **`~1.78 ms`**。
 - **跨进程零拷贝三缓冲 GPU IPC（`Local\DepthXR_IPC_v1`）**：
@@ -153,8 +156,9 @@ DepthXR 已在本机 **3 款不同引擎、不同图形 API、不同分辨率的
 | 游戏 | 引擎与图形 API | 单眼输出分辨率 | 深度缓冲捕获状态 | Add-on GPU 耗时 | 实测立体视差跨度 | 双目匹配度 (NCC) | OpenXR 合成层 | 状态 |
 | :--- | :--- | :---: | :--- | :---: | :---: | :---: | :--- | :---: |
 | **双人成行 (It Takes Two)** | Unreal Engine 4 (DX11) | `1920x1080` | `2400x1352` Reversed-Z（31 draws） | `0.18 – 0.54 ms` @ 160 FPS | **`58.0 px`**（`-48` 至 `+10 px`） | `0.8061` | `XR_KHR_composition_layer_cylinder` | **通过** |
-| **历历在目 (Before Your Eyes)** | Unity 3D (DX11) | **`3840x2160` (真 4K)** | `3840x2160` Reversed-Z（61 draws） | `0.21 – 0.35 ms` @ 156 FPS | **`84.0 px`**（`-48` 至 `+36 px`） | `0.9123` | `XR_KHR_composition_layer_cylinder` | **通过** |
+| **历历在目 (Before Your Eyes)** | Unity 3D (DX11) | **`3840x2160` (真 4K)** | `3840x2160` Reversed-Z（61 draws，`Aligned 1:1`） | `0.21 – 0.35 ms` @ 156 FPS | **`84.0 px`**（`-48` 至 `+36 px`） | `0.9123` | `XR_KHR_composition_layer_cylinder` | **通过** |
 | **伊始之地 (Terra Nil)** | Unity 3D (**DX12**) | `1920x1080` | `1920x1080` Reversed-Z（**清屏前快照**, 120 draws） | `0.09 – 0.13 ms` @ 163 FPS | **`68.0 px`**（`-48` 至 `+20 px`） | `0.9287` | `XR_KHR_composition_layer_cylinder` | **通过** |
+| **风之旅人 (Journey)** | 自研引擎 (DX11) | `1920x1080` | `1920x1080` **Standard-Z**（**自适应动态镜头对齐 `0.894/+0.078 -> 0.943/+0.054`**） | `< 0.50 ms` @ 60 FPS | **`83.5 px`**（`-37` 至 `+47 px`） | 200% 实机核验 | `XrCompositionLayerQuad` | **通过** |
 
 详细测试指标与 2x2 双目核验图（左眼 | 右眼 / 红蓝立体图 | 视差热力图）请查看 [docs/VALIDATION_REPORT.md](docs/VALIDATION_REPORT.md)。
 
@@ -178,7 +182,7 @@ ctest --test-dir build --output-on-failure
 编译产物统一输出至 `build/bin/`：
 - `DepthXR.addon64` — ReShade 6.x 立体 3D 插件（D3D11 + D3D12）
 - `DepthXRHost.exe` — 独立 OpenXR 零拷贝伴侣主机（静态链接官方 Khronos OpenXR Loader）
-- `depthxr_tests.exe` — 19 项单元测试 + 真实显卡 D3D11/D3D12 跨 API 零拷贝与 HLSL 着色器测试套件
+- `depthxr_tests.exe` — 32 项单元测试 + 真实显卡 D3D11/D3D12 跨 API 零拷贝、HLSL 着色器与自适应深度对齐测试套件
 - `depthxr_mock_openxr.dll` + `depthxr_mock_openxr.json` — 无头 Khronos OpenXR 1.0 回环测试运行时
 
 ---

@@ -5,9 +5,17 @@ All notable changes to **DepthXR** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.2] - 2026-12-19
+## [1.0.2] - 2026-12-20
 
-### Fixed (Thorough Close-Up & Cutscene Ghosting Elimination)
+### Added & Fixed (Universal Dynamic Depth Alignment, Stability & Ghosting Elimination)
+- **Continuous Adaptive Color-to-Depth Alignment (`DepthAligner` + `CS_DownsampleAlign`)**:
+  - Added 3-tier Standard-Z / Reversed-Z auto-detection and D3D11/D3D12 active sub-viewport UV tracking (`on_bind_viewports`) for DRS/FSR games.
+  - Encoded `CS_DownsampleAlign` depth in hyperbolic disparity space (`EncodeNormalizedDisparity`, sharing `kDisparityDepthOffset = 0.08f` with `ComputeDisparityPx`), lifting foreground-vs-terrain contrast in 8-bit `R8G8_UNORM` by ~17x (`2/255 -> 35/255`).
+  - Upgraded `DepthAligner` to oriented gradient alignment (`eC * |dot(nC, vD)|`), viewport-preserving optical lens bounds (`preserves_viewport_framing`), and continuous multi-frame adaptive tracking (`should_sample`), so games whose radial post-FX lens distortion shifts with camera FOV (e.g. *Journey* transitioning from `0.894/+0.078` on the title screen to `0.943/+0.054` in gameplay) track smoothly without splitting foreground characters while 1:1 aligned games (*Before Your Eyes*, *It Takes Two*, *Stray*) lock cleanly to `Aligned (1:1)` with zero false positives.
+- **Grazing-Angle Continuous Surface Span Fix (`CS_StereoSynthesize`)**:
+  - Raised the continuous-surface interpolation span cap from `2.25 px` to `3.75 px` when adjacent depth delta is small (`< 0.025`), preventing 1-pixel detached silhouette slivers along curved foreground edges without stretching real depth discontinuities.
+- **Loader-Lock Safe Process Detach (`dllmain.cpp`)**:
+  - Guarded `DLL_PROCESS_DETACH` cleanup with `if (lpvReserved == nullptr)` so UE4/DX11 titles no longer hit `ucrtbase.dll` `0xc0000409` during OS process teardown.
 - **Color-Guided Alpha-Matting Fur / Hair / Glass Snapping + 2D Isotropic Dilation (`CS_PrepareDepth`)**:
   - Upgraded Pass 1 foreground dilation from 1D horizontal-only to a **2D circular/octagonal kernel** (`dx, dy`) so horizontal and diagonal silhouettes (curved caps, shoulders, foliage) no longer leave 1–2 px TAA fringes at background depth.
   - Bound source game color (`t1`) into Pass 1 across both **D3D11** and **D3D12** engines to detect dense translucent fur, hair, and glass (`>= 62%` foreground opacity with midpoint spatial continuity) extending `3–9 px` outside the opaque hardware depth buffer, snapping them to foreground depth so they move with the character instead of detaching into the background.
