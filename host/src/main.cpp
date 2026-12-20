@@ -126,8 +126,30 @@ void register_builtin_backends() {
     });
 }
 
+std::wstring utf8_to_wide(const std::string& text) {
+    if (text.empty()) return std::wstring();
+    const int len = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0);
+    if (len <= 0) return std::wstring();
+    std::wstring out(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), out.data(), len);
+    return out;
+}
+
 bool load_external_plugin(const std::string& dll_path) {
-    HMODULE mod = LoadLibraryA(dll_path.c_str());
+    // A bare file name would send LoadLibrary hunting through the system directories and PATH, so
+    // the name is resolved against the working directory first and the module is loaded by full
+    // path. LOAD_WITH_ALTERED_SEARCH_PATH then resolves the plugin's own dependencies next to it
+    // instead of next to the host.
+    const std::wstring wide_path = utf8_to_wide(dll_path);
+    wchar_t full_path[MAX_PATH] = {};
+    const DWORD full_len = GetFullPathNameW(wide_path.c_str(), MAX_PATH, full_path, nullptr);
+    if (full_len == 0 || full_len >= MAX_PATH) {
+        std::fprintf(stderr, "[DepthXRHost] Cannot resolve the path of backend plugin '%s' (err=%lu)\n",
+            dll_path.c_str(), GetLastError());
+        return false;
+    }
+
+    HMODULE mod = LoadLibraryExW(full_path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!mod) {
         std::fprintf(stderr, "[DepthXRHost] Failed to load external backend plugin: %s (err=%lu)\n",
             dll_path.c_str(), GetLastError());
@@ -141,8 +163,20 @@ bool load_external_plugin(const std::string& dll_path) {
         FreeLibrary(mod);
         return false;
     }
-    fn(&depthxr::HeadsetBackendRegistry::instance(), depthxr::kHeadsetPluginApiVersion);
-    std::printf("[DepthXRHost] Loaded external headset plugin: %s\n", dll_path.c_str());
+
+    auto& registry = depthxr::HeadsetBackendRegistry::instance();
+    const size_t before = registry.list_ids().size();
+    fn(&registry, depthxr::kHeadsetPluginApiVersion);
+    const size_t after = registry.list_ids().size();
+    if (after <= before) {
+        // The module stays loaded. It may have replaced the factory of an id that was already
+        // there, and unloading it would leave that factory pointing into freed code.
+        std::fprintf(stderr, "[DepthXRHost] Plugin %s registered no new backend, probably because it wants a plugin API other than v%u.\n",
+            dll_path.c_str(), depthxr::kHeadsetPluginApiVersion);
+        return false;
+    }
+    std::printf("[DepthXRHost] Loaded external headset plugin: %s (%zu backend(s))\n",
+        dll_path.c_str(), after - before);
     return true;
 }
 

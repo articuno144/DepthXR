@@ -126,7 +126,10 @@ private:
     std::map<std::string, BackendFactoryFn> factories_;
 };
 
-// External C-ABI plugin contract for out-of-tree headset backend DLLs.
+// Plugin contract for out-of-tree headset backend DLLs. The entry point is exported with C
+// linkage, but it hands over a C++ registry and std::function factories that build objects with
+// virtual methods and std::string members, so a plugin has to be built with the same toolchain,
+// standard library and runtime flavour as the host. This is not a stable C ABI.
 constexpr uint32_t kHeadsetPluginApiVersion = 1u;
 using RegisterExternalBackendsFn = void(*)(HeadsetBackendRegistry* registry, uint32_t api_version);
 
