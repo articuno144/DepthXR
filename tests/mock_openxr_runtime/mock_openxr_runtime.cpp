@@ -371,6 +371,15 @@ XrResult XRAPI_CALL mock_xrEnumerateSwapchainFormats(XrSession, uint32_t cap, ui
     return XR_SUCCESS;
 }
 
+XrResult XRAPI_CALL mock_xrEnumerateEnvironmentBlendModes(
+    XrInstance, XrSystemId, XrViewConfigurationType, uint32_t cap, uint32_t* count_out, XrEnvironmentBlendMode* modes)
+{
+    if (count_out) *count_out = 1;
+    if (cap == 0) return XR_SUCCESS;
+    modes[0] = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    return XR_SUCCESS;
+}
+
 XrResult XRAPI_CALL mock_xrCreateSwapchain(XrSession, const XrSwapchainCreateInfo* info, XrSwapchain* sc_out) {
     std::lock_guard<std::mutex> lock(g_mock.mutex);
     if (!g_mock.d3d11_device || !info) return XR_ERROR_VALIDATION_FAILURE;
@@ -587,6 +596,7 @@ XrResult XRAPI_CALL mock_xrGetInstanceProcAddr(XrInstance, const char* name, PFN
     MATCH_XR(xrEndSession)
     MATCH_XR(xrCreateReferenceSpace)
     MATCH_XR(xrDestroySpace)
+    MATCH_XR(xrEnumerateEnvironmentBlendModes)
     MATCH_XR(xrEnumerateSwapchainFormats)
     MATCH_XR(xrCreateSwapchain)
     MATCH_XR(xrDestroySwapchain)
