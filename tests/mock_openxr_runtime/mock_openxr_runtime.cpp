@@ -75,6 +75,7 @@ struct MockState {
     bool session_created = false;
     bool session_running = false;
     bool gfx_reqs_queried = false;
+    LUID required_luid = {};
     bool sent_ready_event = false;
     bool sent_sync_event = false;
     bool sent_focused_event = false;
@@ -352,6 +353,7 @@ XrResult XRAPI_CALL mock_xrGetD3D11GraphicsRequirementsKHR(
     }
     std::lock_guard<std::mutex> lock(g_mock.mutex);
     g_mock.gfx_reqs_queried = true;
+    g_mock.required_luid = reqs->adapterLuid;
     return XR_SUCCESS;
 }
 
@@ -371,6 +373,22 @@ XrResult XRAPI_CALL mock_xrCreateSession(XrInstance, const XrSessionCreateInfo* 
         next = next->next;
     }
     if (!g_mock.d3d11_device) return XR_ERROR_GRAPHICS_DEVICE_INVALID;
+
+    // A real runtime cannot composite from a device on another adapter.
+    ComPtr<IDXGIDevice> dxgi_device;
+    ComPtr<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC adapter_desc{};
+    if (SUCCEEDED(g_mock.d3d11_device.As(&dxgi_device)) &&
+        SUCCEEDED(dxgi_device->GetAdapter(&adapter)) &&
+        SUCCEEDED(adapter->GetDesc(&adapter_desc)) &&
+        (adapter_desc.AdapterLuid.LowPart != g_mock.required_luid.LowPart ||
+         adapter_desc.AdapterLuid.HighPart != g_mock.required_luid.HighPart))
+    {
+        std::fprintf(stderr, "[MockOpenXR] xrCreateSession rejected a device on the wrong adapter\n");
+        g_mock.d3d11_context.Reset();
+        g_mock.d3d11_device.Reset();
+        return XR_ERROR_GRAPHICS_DEVICE_INVALID;
+    }
 
     g_mock.session_created = true;
     g_mock.session_running = false;

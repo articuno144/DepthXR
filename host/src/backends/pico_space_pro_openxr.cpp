@@ -52,6 +52,45 @@ std::string xr_result_str(XrInstance inst, XrResult r) {
     return num;
 }
 
+std::string adapter_name_for_luid(const LUID& luid) {
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+        for (UINT i = 0;; ++i) {
+            Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+            if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_ADAPTER_DESC1 desc{};
+            if (FAILED(adapter->GetDesc1(&desc))) continue;
+            if (desc.AdapterLuid.LowPart == luid.LowPart && desc.AdapterLuid.HighPart == luid.HighPart) {
+                char name[160] = {};
+                WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name) - 1, nullptr, nullptr);
+                return name;
+            }
+        }
+    }
+    char fallback[64] = {};
+    std::snprintf(fallback, sizeof(fallback), "no installed GPU with LUID %08lX%08lX",
+        static_cast<unsigned long>(luid.HighPart), static_cast<unsigned long>(luid.LowPart));
+    return fallback;
+}
+
+bool device_adapter_luid(ID3D11Device* device, LUID& out_luid) {
+    Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_device;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgi_device)))) return false;
+    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+    if (FAILED(dxgi_device->GetAdapter(&adapter))) return false;
+    DXGI_ADAPTER_DESC desc{};
+    if (FAILED(adapter->GetDesc(&desc))) return false;
+    out_luid = desc.AdapterLuid;
+    return true;
+}
+
+std::string feature_level_str(D3D_FEATURE_LEVEL level) {
+    char buf[16] = {};
+    std::snprintf(buf, sizeof(buf), "%u.%u",
+        static_cast<unsigned>(level) >> 12, (static_cast<unsigned>(level) >> 8) & 0xFu);
+    return buf;
+}
+
 std::vector<DWORD> find_pids_by_name(const wchar_t* target_exe) {
     std::vector<DWORD> pids;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -302,6 +341,30 @@ bool PicoSpaceProOpenXRBackend::initialize(
     r = pfn_get_reqs(xr_instance_, xr_system_id_, &gfx_reqs);
     if (XR_FAILED(r)) {
         out_error = "xrGetD3D11GraphicsRequirementsKHR failed: " + xr_result_str(xr_instance_, r);
+        shutdown();
+        return false;
+    }
+
+    // The game's shared eye textures live on the game's adapter, so the device cannot move to
+    // the runtime's. Say which two GPUs disagree instead of retrying an opaque xrCreateSession.
+    LUID device_luid{};
+    const bool have_device_luid = device_adapter_luid(d3d11_device_, device_luid);
+    if (have_device_luid &&
+        (gfx_reqs.adapterLuid.LowPart != 0 || gfx_reqs.adapterLuid.HighPart != 0) &&
+        (device_luid.LowPart != gfx_reqs.adapterLuid.LowPart ||
+         device_luid.HighPart != gfx_reqs.adapterLuid.HighPart))
+    {
+        out_error = "Headset runtime requires GPU '" + adapter_name_for_luid(gfx_reqs.adapterLuid) +
+            "' but the game renders on '" + adapter_name_for_luid(device_luid) +
+            "'. Run the game on the GPU the headset is connected to.";
+        shutdown();
+        return false;
+    }
+    if (d3d11_device_->GetFeatureLevel() < gfx_reqs.minFeatureLevel) {
+        out_error = "Headset runtime requires D3D feature level " + feature_level_str(gfx_reqs.minFeatureLevel) +
+            " but the game's device on '" +
+            (have_device_luid ? adapter_name_for_luid(device_luid) : std::string("its GPU")) +
+            "' is feature level " + feature_level_str(d3d11_device_->GetFeatureLevel()) + ".";
         shutdown();
         return false;
     }
