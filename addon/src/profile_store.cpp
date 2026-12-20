@@ -114,4 +114,4 @@ bool ProfileStore::save(const std::string& path, const StereoSettings& s) {
     }
 }
 
-} // namespace depthxr
+}

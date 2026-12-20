@@ -14,7 +14,6 @@ struct AddonUiState {
     DepthTracker* depth_tracker = nullptr;
     const SharedMemoryBlock* ipc_shm = nullptr;
 
-    std::string profile_path;
     std::string active_api_name;
     std::string last_depth_summary;
     std::string depth_align_status;
@@ -35,4 +34,4 @@ struct AddonUiState {
 
 void draw_depthxr_overlay(AddonUiState& state);
 
-} // namespace depthxr
+}

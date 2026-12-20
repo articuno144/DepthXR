@@ -1,99 +1,15 @@
-#include "stereo_engine.hpp"
-#include "stereo_dibr_hlsl.hpp"
-
-#include <depthxr/depth_aligner.hpp>
-#include <depthxr/win_sync.hpp>
+#include "stereo_engine_common.hpp"
 
 #include <d3d11_4.h>
-#include <d3dcompiler.h>
 #include <dxgi1_2.h>
-#include <wrl/client.h>
 
-#include <algorithm>
 #include <chrono>
-#include <cstdio>
-#include <cstring>
-#include <string>
 
 using Microsoft::WRL::ComPtr;
 
 namespace depthxr {
 
 namespace {
-
-DXGI_FORMAT to_typeless_depth_dxgi(DXGI_FORMAT fmt) noexcept {
-    switch (fmt) {
-        case DXGI_FORMAT_D32_FLOAT:          return DXGI_FORMAT_R32_TYPELESS;
-        case DXGI_FORMAT_D24_UNORM_S8_UINT:  return DXGI_FORMAT_R24G8_TYPELESS;
-        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_R32G8X24_TYPELESS;
-        case DXGI_FORMAT_D16_UNORM:          return DXGI_FORMAT_R16_TYPELESS;
-        default:                             return fmt;
-    }
-}
-
-DXGI_FORMAT to_depth_srv_dxgi(DXGI_FORMAT fmt) noexcept {
-    switch (fmt) {
-        case DXGI_FORMAT_D32_FLOAT:
-        case DXGI_FORMAT_R32_TYPELESS:
-        case DXGI_FORMAT_R32_FLOAT:
-            return DXGI_FORMAT_R32_FLOAT;
-        case DXGI_FORMAT_D24_UNORM_S8_UINT:
-        case DXGI_FORMAT_R24G8_TYPELESS:
-        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-            return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-        case DXGI_FORMAT_R32G8X24_TYPELESS:
-        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-            return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-        case DXGI_FORMAT_D16_UNORM:
-        case DXGI_FORMAT_R16_TYPELESS:
-        case DXGI_FORMAT_R16_UNORM:
-            return DXGI_FORMAT_R16_UNORM;
-        default:
-            return DXGI_FORMAT_R32_FLOAT;
-    }
-}
-
-DXGI_FORMAT to_color_srv_dxgi(DXGI_FORMAT fmt) noexcept {
-    switch (fmt) {
-        case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
-        case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
-        case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
-        case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
-        default: return fmt;
-    }
-}
-
-bool is_rgba8_copy_compatible(DXGI_FORMAT fmt) noexcept {
-    return fmt == DXGI_FORMAT_R8G8B8A8_UNORM ||
-           fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
-           fmt == DXGI_FORMAT_R8G8B8A8_TYPELESS;
-}
-
-bool compile_cs(const char* entry, ComPtr<ID3DBlob>& out_blob) {
-    ComPtr<ID3DBlob> errors;
-    const HRESULT hr = D3DCompile(
-        kStereoDibrHlslSource,
-        std::strlen(kStereoDibrHlslSource),
-        "stereo_dibr.hlsl",
-        nullptr,
-        nullptr,
-        entry,
-        "cs_5_0",
-        D3DCOMPILE_OPTIMIZATION_LEVEL3,
-        0,
-        &out_blob,
-        &errors);
-    if (FAILED(hr)) {
-        if (errors) {
-            std::string msg = std::string("[DepthXR D3D11] HLSL compile error in ") + entry + ": " +
-                              static_cast<const char*>(errors->GetBufferPointer());
-            reshade::log::message(reshade::log::level::error, msg.c_str());
-        }
-        return false;
-    }
-    return true;
-}
 
 const char* kFullscreenBlitHlsl = R"(
 Texture2D<float4> gBlitTex : register(t0);
@@ -125,13 +41,11 @@ public:
         device_ = raw_dev;
         device_->GetImmediateContext(&context_);
 
-        // Query D3D11.4 interfaces for zero-copy cross-process GPU fence synchronization
         device_.As(&device5_);
         if (context_) {
             context_.As(&context4_);
         }
 
-        // Query GPU adapter LUID
         ComPtr<IDXGIDevice> dxgi_dev;
         if (SUCCEEDED(device_.As(&dxgi_dev))) {
             ComPtr<IDXGIAdapter> adapter;
@@ -144,13 +58,12 @@ public:
             }
         }
 
-        // Compile 5 compute shaders (Passes 1-4 + calibration-only CS_DownsampleAlign)
         ComPtr<ID3DBlob> b_prep, b_synth, b_inpaint, b_prev, b_align;
-        if (!compile_cs("CS_PrepareDepth", b_prep) ||
-            !compile_cs("CS_StereoSynthesize", b_synth) ||
-            !compile_cs("CS_TemporalInpaint", b_inpaint) ||
-            !compile_cs("CS_DesktopPreview", b_prev) ||
-            !compile_cs("CS_DownsampleAlign", b_align)) {
+        if (!compile_stereo_cs("D3D11", "CS_PrepareDepth", b_prep) ||
+            !compile_stereo_cs("D3D11", "CS_StereoSynthesize", b_synth) ||
+            !compile_stereo_cs("D3D11", "CS_TemporalInpaint", b_inpaint) ||
+            !compile_stereo_cs("D3D11", "CS_DesktopPreview", b_prev) ||
+            !compile_stereo_cs("D3D11", "CS_DownsampleAlign", b_align)) {
             return false;
         }
 
@@ -162,7 +75,6 @@ public:
             return false;
         }
 
-        // Small 320x180 RG8 GPU + CPU staging textures used ONLY during initial 2-frame auto-alignment
         {
             D3D11_TEXTURE2D_DESC ad{};
             ad.Width = DepthAligner::kGridWidth;
@@ -186,7 +98,6 @@ public:
         align_copy_frame_ = 0;
         last_align_dispatch_frame_ = 0;
 
-        // Compile optional fullscreen preview blit shaders (for BGRA / HDR backbuffers)
         ComPtr<ID3DBlob> b_vs, b_ps, b_err;
         if (SUCCEEDED(D3DCompile(kFullscreenBlitHlsl, std::strlen(kFullscreenBlitHlsl), "blit.hlsl", nullptr, nullptr, "VS_Full", "vs_5_0", 0, 0, &b_vs, &b_err)) &&
             SUCCEEDED(D3DCompile(kFullscreenBlitHlsl, std::strlen(kFullscreenBlitHlsl), "blit.hlsl", nullptr, nullptr, "PS_Full", "ps_5_0", 0, 0, &b_ps, &b_err))) {
@@ -194,7 +105,6 @@ public:
             device_->CreatePixelShader(b_ps->GetBufferPointer(), b_ps->GetBufferSize(), nullptr, &ps_blit_);
         }
 
-        // Constant buffer
         D3D11_BUFFER_DESC cb_desc{};
         cb_desc.ByteWidth = sizeof(StereoGpuCB);
         cb_desc.Usage = D3D11_USAGE_DYNAMIC;
@@ -204,7 +114,6 @@ public:
             return false;
         }
 
-        // Linear clamp sampler
         D3D11_SAMPLER_DESC samp_desc{};
         samp_desc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         samp_desc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -215,7 +124,6 @@ public:
             return false;
         }
 
-        // Shared D3D11.4 GPU fence
         if (device5_) {
             if (SUCCEEDED(device5_->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&shared_fence_)))) {
                 HANDLE h_fence = nullptr;
@@ -303,14 +211,12 @@ public:
             return res;
         }
 
-        // Copy backbuffer cleanly (handles MSAA swapchains via ResolveSubresource)
         if (bb_desc.SampleDesc.Count > 1) {
             ctx->ResolveSubresource(color_copy_.Get(), 0, backbuffer, 0, to_color_srv_dxgi(bb_desc.Format));
         } else {
             ctx->CopyResource(color_copy_.Get(), backbuffer);
         }
 
-        // Copy depth buffer cleanly when available
         bool has_valid_depth = false;
         uint32_t depth_w = out_w;
         uint32_t depth_h = out_h;
@@ -328,7 +234,6 @@ public:
             }
         }
 
-        // Save D3D11 CS state so we never disturb the game or ReShade
         ComPtr<ID3D11ComputeShader> saved_cs;
         ID3D11Buffer* saved_cb[1] = {};
         ID3D11SamplerState* saved_samp[1] = {};
@@ -344,29 +249,7 @@ public:
         const uint32_t slot = static_cast<uint32_t>(next_frame % kRingSlots);
         const uint32_t prev_slot = static_cast<uint32_t>((next_frame + kRingSlots - 1) % kRingSlots);
 
-        bool reversed_z = depth.detected_reversed_z;
-        if (settings.depth_convention == static_cast<int32_t>(DepthConvention::StandardZ)) {
-            reversed_z = false;
-        } else if (settings.depth_convention == static_cast<int32_t>(DepthConvention::ReversedZ)) {
-            reversed_z = true;
-        }
-
-        // Compute active sub-viewport UV transform (automatic DRS / FSR / ScreenPercentage support)
-        float vp_ox = 0.0f, vp_oy = 0.0f, vp_sx = 1.0f, vp_sy = 1.0f;
-        if (has_valid_depth && depth.viewport_w >= 64.0f && depth.viewport_h >= 64.0f && depth_w > 0 && depth_h > 0) {
-            vp_ox = std::clamp(depth.viewport_x / static_cast<float>(depth_w), 0.0f, 0.5f);
-            vp_oy = std::clamp(depth.viewport_y / static_cast<float>(depth_h), 0.0f, 0.5f);
-            vp_sx = std::clamp(depth.viewport_w / static_cast<float>(depth_w), 0.25f, 1.0f - vp_ox);
-            vp_sy = std::clamp(depth.viewport_h / static_cast<float>(depth_h), 0.25f, 1.0f - vp_oy);
-        }
-
-        // Consume any completed async auto-alignment readback (non-blocking, zero GPU stall!)
-        const bool has_manual_align =
-            std::fabs(settings.depth_scale_x - 1.0f) > 0.001f ||
-            std::fabs(settings.depth_scale_y - 1.0f) > 0.001f ||
-            std::fabs(settings.depth_offset_x) > 0.0005f ||
-            std::fabs(settings.depth_offset_y) > 0.0005f ||
-            std::fabs(settings.depth_lens_k1) > 0.0005f;
+        const bool has_manual_align = has_manual_depth_alignment(settings);
         const bool use_auto_align = settings.auto_depth_align && !has_manual_align;
 
         if (use_auto_align && align_copy_pending_ &&
@@ -391,72 +274,15 @@ public:
             }
         }
 
-        float eff_sx = settings.depth_scale_x;
-        float eff_sy = settings.depth_scale_y;
-        float eff_ox = settings.depth_offset_x;
-        float eff_oy = settings.depth_offset_y;
-        float eff_k1 = settings.depth_lens_k1;
-        if (use_auto_align) {
-            const auto& ap = aligner_.params();
-            eff_sx = ap.scale_x;
-            eff_sy = ap.scale_y;
-            eff_ox = ap.offset_x;
-            eff_oy = ap.offset_y;
-            eff_k1 = ap.lens_k1;
-            last_align_status_ = aligner_.status_text();
-        } else if (has_manual_align) {
-            char mbuf[128] = {};
-            std::snprintf(mbuf, sizeof(mbuf), "Manual (scale=%.3f,%.3f lens=%+.3f)", eff_sx, eff_sy, eff_k1);
-            last_align_status_ = mbuf;
-        } else {
-            last_align_status_ = "Manual (1:1)";
-        }
+        const DepthAlignmentParams align = resolve_depth_alignment(
+            settings, aligner_, use_auto_align, has_manual_align, last_align_status_);
 
-        // Upload constant buffer
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (SUCCEEDED(ctx->Map(cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-            auto* cb = static_cast<StereoGpuCB*>(mapped.pData);
-            cb->color_size[0] = bb_desc.Width;
-            cb->color_size[1] = bb_desc.Height;
-            cb->depth_size[0] = depth_w;
-            cb->depth_size[1] = depth_h;
-            cb->out_size[0] = out_w;
-            cb->out_size[1] = out_h;
-            cb->separation = settings.separation;
-            cb->convergence = settings.convergence;
-            cb->max_disparity_pct = settings.max_disparity_pct;
-            cb->depth_near = settings.depth_near;
-            cb->depth_far = settings.depth_far;
-            cb->inpaint_strength = settings.inpaint_strength;
-            cb->temporal_blend = settings.temporal_blend;
-            cb->depth_edge_threshold = settings.depth_edge_threshold;
-            cb->hud_depth_threshold = settings.hud_depth_threshold;
-            cb->hud_parallax_offset = settings.hud_parallax_offset;
-            cb->head_offset_x = head_offset_m ? head_offset_m[0] : 0.0f;
-            cb->head_offset_y = head_offset_m ? head_offset_m[1] : 0.0f;
-            cb->micro_parallax_strength = settings.micro_parallax_strength;
-            // When post-FX lens/overscan warping is active, add +1 px edge dilation (max 4) to cleanly
-            // absorb post-process resampling/FXAA rim blur around thin silhouettes.
-            const bool lens_warped = (std::fabs(eff_k1) > 0.005f || std::fabs(eff_sx - 1.0f) > 0.015f);
-            cb->edge_dilation_px = std::clamp(settings.edge_dilation_px + (lens_warped ? 1 : 0), 0, 4);
-            cb->reversed_z = reversed_z ? 1u : 0u;
-            cb->log_depth = settings.depth_logarithmic ? 1u : 0u;
-            cb->flip_depth_y = settings.depth_flip_y ? 1u : 0u;
-            cb->hud_protection = settings.hud_protection ? 1u : 0u;
-            cb->has_valid_depth = has_valid_depth ? 1u : 0u;
-            cb->has_history = has_history_ ? 1u : 0u;
-            cb->preview_mode = static_cast<uint32_t>(settings.desktop_preview_mode);
-            cb->frame_index = static_cast<uint32_t>(next_frame);
-            cb->depth_vp_origin[0] = vp_ox;
-            cb->depth_vp_origin[1] = vp_oy;
-            cb->depth_vp_scale[0] = vp_sx;
-            cb->depth_vp_scale[1] = vp_sy;
-            cb->depth_align_scale[0] = eff_sx;
-            cb->depth_align_scale[1] = eff_sy;
-            cb->depth_align_offset[0] = eff_ox;
-            cb->depth_align_offset[1] = eff_oy;
-            cb->depth_lens_k1 = eff_k1;
-            cb->_pad_align[0] = cb->_pad_align[1] = cb->_pad_align[2] = 0.0f;
+            populate_stereo_gpu_cb(
+                *static_cast<StereoGpuCB*>(mapped.pData),
+                bb_desc.Width, bb_desc.Height, depth_w, depth_h, out_w, out_h,
+                depth, settings, align, head_offset_m, has_valid_depth, has_history_, next_frame);
             ctx->Unmap(cb_.Get(), 0);
         }
 
@@ -471,7 +297,6 @@ public:
         const uint32_t gx = (out_w + 7u) / 8u;
         const uint32_t gy = (out_h + 7u) / 8u;
 
-        // Pass 1: CS_PrepareDepth (t0 = raw depth, t1 = source color for alpha-matting fur/hair/glass snap)
         {
             ID3D11ShaderResourceView* srvs[2] = {
                 has_valid_depth ? depth_copy_srv_.Get() : nullptr,
@@ -503,7 +328,6 @@ public:
             ctx->CSSetShaderResources(0, 2, null_srvs);
         }
 
-        // Pass 2: CS_StereoSynthesize (LDS-cached [64, 1, 1] scanline tiles)
         {
             ID3D11ShaderResourceView* srvs[2] = { color_copy_srv_.Get(), prep_depth_srv_.Get() };
             ID3D11UnorderedAccessView* uavs[2] = { raw_left_uav_.Get(), raw_right_uav_.Get() };
@@ -515,7 +339,6 @@ public:
             ctx->CSSetShaderResources(0, 2, null_srvs);
         }
 
-        // Pass 3: CS_TemporalInpaint -> writes directly to Shared Left[slot] & Right[slot]
         {
             ID3D11ShaderResourceView* srvs[5] = {
                 raw_left_srv_.Get(),
@@ -536,7 +359,6 @@ public:
             ctx->CSSetShaderResources(0, 5, null_srvs);
         }
 
-        // Pass 4 (Optional): Local Desktop Diagnostic Preview
         if (settings.desktop_preview_mode != static_cast<int32_t>(DesktopPreviewMode::Off) && preview_tex_) {
             ID3D11ShaderResourceView* srvs[4] = {
                 shared_left_srv_[slot].Get(),
@@ -559,7 +381,6 @@ public:
             }
         }
 
-        // Restore D3D11 CS state
         ctx->CSSetShader(saved_cs.Get(), nullptr, 0);
         ctx->CSSetConstantBuffers(0, 1, saved_cb);
         ctx->CSSetSamplers(0, 1, saved_samp);
@@ -570,7 +391,6 @@ public:
         for (auto* p : saved_srvs) if (p) p->Release();
         for (auto* p : saved_uavs) if (p) p->Release();
 
-        // Signal cross-process shared GPU fence so DepthXRHost can zero-copy consume immediately!
         if (shared_fence_ && context4_) {
             ComPtr<ID3D11DeviceContext4> active_ctx4;
             if (SUCCEEDED(ctx->QueryInterface(IID_PPV_ARGS(&active_ctx4)))) {
@@ -578,26 +398,15 @@ public:
             } else {
                 context4_->Signal(shared_fence_.Get(), next_frame);
             }
-            ctx->Flush();
-        } else {
-            ctx->Flush();
         }
+        ctx->Flush();
 
         frame_counter_ = next_frame;
         has_history_ = true;
 
-        out_pub.api = GraphicsApi::D3D11;
-        out_pub.adapter_luid_low = luid_low_;
-        out_pub.adapter_luid_high = luid_high_;
-        out_pub.eye_width = out_w;
-        out_pub.eye_height = out_h;
-        out_pub.dxgi_format = static_cast<uint32_t>(DXGI_FORMAT_R8G8B8A8_UNORM);
-        for (uint32_t i = 0; i < kRingSlots; ++i) {
-            out_pub.left_handles[i] = reinterpret_cast<uint64_t>(shared_left_handles_[i].get());
-            out_pub.right_handles[i] = reinterpret_cast<uint64_t>(shared_right_handles_[i].get());
-        }
-        out_pub.fence_handle = reinterpret_cast<uint64_t>(fence_handle_.get());
-        out_pub.resources_recreated = recreated;
+        populate_publish_info(
+            out_pub, GraphicsApi::D3D11, luid_low_, luid_high_, out_w, out_h,
+            shared_left_handles_, shared_right_handles_, fence_handle_, recreated);
 
         auto t1 = std::chrono::steady_clock::now();
         res.ok = true;
@@ -622,7 +431,6 @@ private:
             return;
         }
 
-        // Save minimal graphics state
         ComPtr<ID3D11VertexShader> old_vs;
         ComPtr<ID3D11PixelShader> old_ps;
         ComPtr<ID3D11InputLayout> old_il;
@@ -661,7 +469,6 @@ private:
         ctx->PSSetSamplers(0, 1, samps);
         ctx->Draw(3, 0);
 
-        // Restore
         ctx->OMSetRenderTargets(1, old_rtvs, old_dsv);
         ctx->RSSetViewports(num_vp, &old_vp);
         ctx->IASetInputLayout(old_il.Get());
@@ -687,7 +494,6 @@ private:
 
         release_sized_resources();
 
-        // Color copy matching backbuffer format
         D3D11_TEXTURE2D_DESC cdesc{};
         cdesc.Width = color_w;
         cdesc.Height = color_h;
@@ -708,7 +514,6 @@ private:
             return false;
         }
 
-        // Prepared depth/disparity buffer (RGBA16F)
         auto create_rw_tex = [&](uint32_t w, uint32_t h, DXGI_FORMAT fmt, UINT misc_flags,
                                  ComPtr<ID3D11Texture2D>& tex,
                                  ComPtr<ID3D11ShaderResourceView>& srv,
@@ -737,7 +542,6 @@ private:
             return false;
         }
 
-        // Shared Zero-Copy Left & Right Eye Ring Buffers (NT Shared Handles!)
         const UINT shared_flags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
         for (uint32_t i = 0; i < kRingSlots; ++i) {
             if (!create_rw_tex(out_w, out_h, DXGI_FORMAT_R8G8B8A8_UNORM, shared_flags,
@@ -911,10 +715,10 @@ private:
     bool has_history_ = false;
 };
 
-} // namespace
+}
 
 std::unique_ptr<IStereoDibrEngine> create_d3d11_stereo_engine() {
     return std::make_unique<StereoDibrD3D11>();
 }
 
-} // namespace depthxr
+}

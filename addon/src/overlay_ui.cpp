@@ -15,7 +15,6 @@ void draw_depthxr_overlay(AddonUiState& state) {
     if (!state.settings) return;
     StereoSettings& s = *state.settings;
 
-    // Header & Host Connection Status
     ImGui::Text("DepthXR v1.0.2  |  Zero-Copy Stereo 3D -> OpenXR Bridge");
     ImGui::Separator();
 
@@ -76,7 +75,6 @@ void draw_depthxr_overlay(AddonUiState& state) {
 
     ImGui::Separator();
 
-    // Quick Actions
     ImGui::Checkbox("Enable Stereo 3D Synthesis (F9)", &s.enabled);
     ImGui::SameLine();
     if (ImGui::Button("Recenter Screen (F11)")) {
@@ -99,7 +97,6 @@ void draw_depthxr_overlay(AddonUiState& state) {
         ImGui::TextColored(ImVec4(0.4f, 0.95f, 0.6f, 1.0f), "%s", state.toast_message.c_str());
     }
 
-    // 1. Stereoscopic Geometry
     if (ImGui::CollapsingHeader("1. Stereo Depth & Comfort", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::SliderFloat("Stereo Separation", &s.separation, 0.0f, 4.0f, "%.2f");
         ImGui::SliderFloat("Convergence Plane", &s.convergence, 0.05f, 0.95f, "%.2f");
@@ -108,9 +105,8 @@ void draw_depthxr_overlay(AddonUiState& state) {
         ImGui::SliderFloat("Per-Eye Resolution Scale", &s.output_scale, 0.5f, 1.0f, "%.2f");
     }
 
-    // 2. Artifact Suppression & HUD Protection
     if (ImGui::CollapsingHeader("2. Disocclusion Inpainting & HUD Protection", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::SliderInt("Anti-Halo Edge Dilation (px)", &s.edge_dilation_px, 0, 8);
+        ImGui::SliderInt("Anti-Halo Edge Dilation (px)", &s.edge_dilation_px, 0, 4);
         ImGui::SliderFloat("Background Inpaint Strength", &s.inpaint_strength, 0.0f, 1.0f, "%.2f");
         ImGui::SliderFloat("Temporal History Fill", &s.temporal_blend, 0.0f, 0.85f, "%.2f");
         ImGui::SliderFloat("Depth Edge Threshold", &s.depth_edge_threshold, 0.01f, 0.30f, "%.3f");
@@ -122,7 +118,6 @@ void draw_depthxr_overlay(AddonUiState& state) {
         }
     }
 
-    // 3. PICO Space Pro Virtual Screen (Live IPC Sync)
     if (ImGui::CollapsingHeader("3. PICO Space Pro Virtual Screen (PageUp/Down: Resize | Ctrl+Up/Down: Height | F11: Recenter)", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::Checkbox("Use Curved Cylinder Screen (XR_KHR_composition_layer_cylinder)", &s.use_curved_screen);
         ImGui::SliderFloat("Screen Width (m)", &s.screen_width_m, 0.8f, 6.0f, "%.2f m");
@@ -145,7 +140,6 @@ void draw_depthxr_overlay(AddonUiState& state) {
         ImGui::Checkbox("Auto-Launch DepthXRHost When Game Starts (Zero-Click)", &s.auto_launch_host);
     }
 
-    // 4. Depth Buffer Calibration & Selector
     if (ImGui::CollapsingHeader("4. Depth Buffer Calibration & Override")) {
         const char* conv_items[] = { "Auto (from Clear Depth)", "Standard-Z (0=near, 1=far)", "Reversed-Z (1=near, 0=far)" };
         int conv_idx = s.depth_convention + 1;
@@ -202,7 +196,6 @@ void draw_depthxr_overlay(AddonUiState& state) {
         }
     }
 
-    // 5. Desktop Diagnostic Preview
     if (ImGui::CollapsingHeader("5. Desktop Monitor Diagnostic Preview (F10)")) {
         const char* preview_items[] = {
             "Off (Keep Monitor 2D - Recommended for VR)",
@@ -217,4 +210,4 @@ void draw_depthxr_overlay(AddonUiState& state) {
     }
 }
 
-} // namespace depthxr
+}

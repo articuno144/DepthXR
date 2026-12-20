@@ -1,74 +1,15 @@
-#include "stereo_engine.hpp"
-#include "stereo_dibr_hlsl.hpp"
-
-#include <depthxr/depth_aligner.hpp>
-#include <depthxr/win_sync.hpp>
+#include "stereo_engine_common.hpp"
 
 #include <d3d12.h>
-#include <d3dcompiler.h>
 #include <dxgi1_4.h>
-#include <wrl/client.h>
 
-#include <algorithm>
 #include <chrono>
-#include <cstdio>
-#include <cstring>
-#include <string>
 
 using Microsoft::WRL::ComPtr;
 
 namespace depthxr {
 
 namespace {
-
-DXGI_FORMAT to_typeless_depth_dxgi12(DXGI_FORMAT fmt) noexcept {
-    switch (fmt) {
-        case DXGI_FORMAT_D32_FLOAT:            return DXGI_FORMAT_R32_TYPELESS;
-        case DXGI_FORMAT_D24_UNORM_S8_UINT:    return DXGI_FORMAT_R24G8_TYPELESS;
-        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_R32G8X24_TYPELESS;
-        case DXGI_FORMAT_D16_UNORM:            return DXGI_FORMAT_R16_TYPELESS;
-        default:                               return fmt;
-    }
-}
-
-DXGI_FORMAT to_depth_srv_dxgi12(DXGI_FORMAT fmt) noexcept {
-    switch (fmt) {
-        case DXGI_FORMAT_D32_FLOAT:
-        case DXGI_FORMAT_R32_TYPELESS:
-        case DXGI_FORMAT_R32_FLOAT:
-            return DXGI_FORMAT_R32_FLOAT;
-        case DXGI_FORMAT_D24_UNORM_S8_UINT:
-        case DXGI_FORMAT_R24G8_TYPELESS:
-        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-            return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-        case DXGI_FORMAT_R32G8X24_TYPELESS:
-        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-            return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-        case DXGI_FORMAT_D16_UNORM:
-        case DXGI_FORMAT_R16_TYPELESS:
-        case DXGI_FORMAT_R16_UNORM:
-            return DXGI_FORMAT_R16_UNORM;
-        default:
-            return DXGI_FORMAT_R32_FLOAT;
-    }
-}
-
-DXGI_FORMAT to_color_srv_dxgi12(DXGI_FORMAT fmt) noexcept {
-    switch (fmt) {
-        case DXGI_FORMAT_R8G8B8A8_TYPELESS:     return DXGI_FORMAT_R8G8B8A8_UNORM;
-        case DXGI_FORMAT_B8G8R8A8_TYPELESS:     return DXGI_FORMAT_B8G8R8A8_UNORM;
-        case DXGI_FORMAT_R10G10B10A2_TYPELESS:  return DXGI_FORMAT_R10G10B10A2_UNORM;
-        case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
-        default: return fmt;
-    }
-}
-
-bool is_rgba8_copy_compatible12(DXGI_FORMAT fmt) noexcept {
-    return fmt == DXGI_FORMAT_R8G8B8A8_UNORM ||
-           fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
-           fmt == DXGI_FORMAT_R8G8B8A8_TYPELESS;
-}
 
 D3D12_RESOURCE_BARRIER make_transition(ID3D12Resource* res, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
     D3D12_RESOURCE_BARRIER b{};
@@ -80,43 +21,10 @@ D3D12_RESOURCE_BARRIER make_transition(ID3D12Resource* res, D3D12_RESOURCE_STATE
     return b;
 }
 
-D3D12_RESOURCE_BARRIER make_uav_barrier(ID3D12Resource* res) {
-    D3D12_RESOURCE_BARRIER b{};
-    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    b.UAV.pResource = res;
-    return b;
-}
-
-bool compile_cs12(const char* entry, ComPtr<ID3DBlob>& out_blob) {
-    ComPtr<ID3DBlob> errors;
-    const HRESULT hr = D3DCompile(
-        kStereoDibrHlslSource,
-        std::strlen(kStereoDibrHlslSource),
-        "stereo_dibr.hlsl",
-        nullptr,
-        nullptr,
-        entry,
-        "cs_5_0",
-        D3DCOMPILE_OPTIMIZATION_LEVEL3,
-        0,
-        &out_blob,
-        &errors);
-    if (FAILED(hr)) {
-        if (errors) {
-            std::string msg = std::string("[DepthXR D3D12] HLSL compile error in ") + entry + ": " +
-                              static_cast<const char*>(errors->GetBufferPointer());
-            reshade::log::message(reshade::log::level::error, msg.c_str());
-        }
-        return false;
-    }
-    return true;
-}
-
-// Descriptor heap layout (dynamically sized for kRingSlots, contiguous tables per pass):
-//   Pass 1 (Prepare):        SRVs [0..1] (depth, color), UAV [2] (prep_depth)
-//   Pass 2 (Synth):          SRVs [3..4] (color, prep_depth), UAVs [5..6] (raw_L, raw_R)
-//   Pass 3 (Inpaint slot s): base = 7 + s * 7 -> SRVs [base..base+4], UAVs [base+5..base+6]
-//   Pass 4 (Preview slot s): base = 7 + kRingSlots * 7 + s * 5 -> SRVs [base..base+3], UAV [base+4]
+constexpr UINT kPass1SrvBase = 0u;
+constexpr UINT kPass1UavBase = 2u;
+constexpr UINT kPass2SrvBase = 3u;
+constexpr UINT kPass2UavBase = 5u;
 constexpr UINT kPass3Base = 7u;
 constexpr UINT kPass3Stride = 7u;
 constexpr UINT kPass4Base = kPass3Base + kRingSlots * kPass3Stride;
@@ -142,7 +50,6 @@ public:
         luid_low_ = luid.LowPart;
         luid_high_ = luid.HighPart;
 
-        // Private command allocators + command list (never clobbers game/ReShade command list state!)
         for (uint32_t i = 0; i < kRingSlots; ++i) {
             if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmd_alloc_[i])))) {
                 return false;
@@ -153,7 +60,6 @@ public:
         }
         cmd_list_->Close();
 
-        // Shader-visible CBV/SRV/UAV descriptor heap
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         hd.NumDescriptors = kDescHeapSize;
@@ -163,11 +69,6 @@ public:
         }
         desc_stride_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
-        // Root signature:
-        //   Param 0: Root CBV (b0)
-        //   Param 1: Descriptor table of 5 SRVs (t0..t4)
-        //   Param 2: Descriptor table of 2 UAVs (u0..u1)
-        //   Static sampler s0 (linear clamp)
         D3D12_DESCRIPTOR_RANGE srv_range{};
         srv_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
         srv_range.NumDescriptors = 5;
@@ -216,10 +117,9 @@ public:
             return false;
         }
 
-        // Compile 4 compute PSOs
         auto make_pso = [&](const char* entry, ComPtr<ID3D12PipelineState>& out_pso) -> bool {
             ComPtr<ID3DBlob> cs;
-            if (!compile_cs12(entry, cs)) return false;
+            if (!compile_stereo_cs("D3D12", entry, cs)) return false;
             D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
             pd.pRootSignature = root_sig_.Get();
             pd.CS = { cs->GetBufferPointer(), cs->GetBufferSize() };
@@ -234,7 +134,6 @@ public:
             return false;
         }
 
-        // Small 320x180 RG8 GPU + readback buffer for calibration-only automatic Color-to-Depth alignment
         if (create_tex2d(DepthAligner::kGridWidth, DepthAligner::kGridHeight, DXGI_FORMAT_R8G8_UNORM,
                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_HEAP_FLAG_NONE,
                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, align_tex_))
@@ -260,7 +159,6 @@ public:
         align_copy_frame_ = 0;
         last_align_dispatch_frame_ = 0;
 
-        // Persistent upload CB (256-byte aligned per ring slot)
         D3D12_HEAP_PROPERTIES upload_hp{};
         upload_hp.Type = D3D12_HEAP_TYPE_UPLOAD;
         D3D12_RESOURCE_DESC cb_rd{};
@@ -278,7 +176,6 @@ public:
             return false;
         }
 
-        // Cross-process shared D3D12 fence
         if (FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&shared_fence_)))) {
             return false;
         }
@@ -369,7 +266,6 @@ public:
             return res;
         }
 
-        // Wait if this ring slot's command allocator is still executing on GPU
         const uint64_t next_frame = frame_counter_ + 1;
         const uint32_t slot = static_cast<uint32_t>(next_frame % kRingSlots);
         if (slot_fence_val_[slot] > 0 && shared_fence_->GetCompletedValue() < slot_fence_val_[slot]) {
@@ -377,7 +273,6 @@ public:
             WaitForSingleObject(fence_event_.get(), 200);
         }
 
-        // Check depth buffer
         bool has_valid_depth = false;
         uint32_t depth_w = out_w;
         uint32_t depth_h = out_h;
@@ -395,7 +290,6 @@ public:
             }
         }
 
-        // Step 1: Record backbuffer + depth copies on ReShade's immediate command list, then flush it
         const auto bb_rs_state = from_present
             ? reshade::api::resource_usage::present
             : reshade::api::resource_usage::render_target;
@@ -420,36 +314,12 @@ public:
             rs_queue->flush_immediate_command_list();
         }
 
-        // Update descriptors if resources were just created/resized
         if (descriptors_dirty_) {
             write_all_descriptors(has_valid_depth);
             descriptors_dirty_ = false;
         }
 
-        // Upload CB for this slot
-        bool reversed_z = depth.detected_reversed_z;
-        if (settings.depth_convention == static_cast<int32_t>(DepthConvention::StandardZ)) {
-            reversed_z = false;
-        } else if (settings.depth_convention == static_cast<int32_t>(DepthConvention::ReversedZ)) {
-            reversed_z = true;
-        }
-
-        // Compute active sub-viewport UV transform (automatic DRS / FSR / ScreenPercentage support)
-        float vp_ox = 0.0f, vp_oy = 0.0f, vp_sx = 1.0f, vp_sy = 1.0f;
-        if (has_valid_depth && depth.viewport_w >= 64.0f && depth.viewport_h >= 64.0f && depth_w > 0 && depth_h > 0) {
-            vp_ox = std::clamp(depth.viewport_x / static_cast<float>(depth_w), 0.0f, 0.5f);
-            vp_oy = std::clamp(depth.viewport_y / static_cast<float>(depth_h), 0.0f, 0.5f);
-            vp_sx = std::clamp(depth.viewport_w / static_cast<float>(depth_w), 0.25f, 1.0f - vp_ox);
-            vp_sy = std::clamp(depth.viewport_h / static_cast<float>(depth_h), 0.25f, 1.0f - vp_oy);
-        }
-
-        // Consume completed zero-stall readback for automatic Color-to-Depth alignment
-        const bool has_manual_align =
-            std::fabs(settings.depth_scale_x - 1.0f) > 0.001f ||
-            std::fabs(settings.depth_scale_y - 1.0f) > 0.001f ||
-            std::fabs(settings.depth_offset_x) > 0.0005f ||
-            std::fabs(settings.depth_offset_y) > 0.0005f ||
-            std::fabs(settings.depth_lens_k1) > 0.0005f;
+        const bool has_manual_align = has_manual_depth_alignment(settings);
         const bool use_auto_align = settings.auto_depth_align && !has_manual_align;
 
         if (use_auto_align && align_copy_pending_ &&
@@ -475,69 +345,14 @@ public:
             align_copy_pending_ = false;
         }
 
-        float eff_sx = settings.depth_scale_x;
-        float eff_sy = settings.depth_scale_y;
-        float eff_ox = settings.depth_offset_x;
-        float eff_oy = settings.depth_offset_y;
-        float eff_k1 = settings.depth_lens_k1;
-        if (use_auto_align) {
-            const auto& ap = aligner_.params();
-            eff_sx = ap.scale_x;
-            eff_sy = ap.scale_y;
-            eff_ox = ap.offset_x;
-            eff_oy = ap.offset_y;
-            eff_k1 = ap.lens_k1;
-            last_align_status_ = aligner_.status_text();
-        } else if (has_manual_align) {
-            char mbuf[128] = {};
-            std::snprintf(mbuf, sizeof(mbuf), "Manual (scale=%.3f,%.3f lens=%+.3f)", eff_sx, eff_sy, eff_k1);
-            last_align_status_ = mbuf;
-        } else {
-            last_align_status_ = "Manual (1:1)";
-        }
+        const DepthAlignmentParams align = resolve_depth_alignment(
+            settings, aligner_, use_auto_align, has_manual_align, last_align_status_);
 
-        auto* cb = reinterpret_cast<StereoGpuCB*>(cb_mapped_ + 256ull * slot);
-        cb->color_size[0] = color_w;
-        cb->color_size[1] = color_h;
-        cb->depth_size[0] = depth_w;
-        cb->depth_size[1] = depth_h;
-        cb->out_size[0] = out_w;
-        cb->out_size[1] = out_h;
-        cb->separation = settings.separation;
-        cb->convergence = settings.convergence;
-        cb->max_disparity_pct = settings.max_disparity_pct;
-        cb->depth_near = settings.depth_near;
-        cb->depth_far = settings.depth_far;
-        cb->inpaint_strength = settings.inpaint_strength;
-        cb->temporal_blend = settings.temporal_blend;
-        cb->depth_edge_threshold = settings.depth_edge_threshold;
-        cb->hud_depth_threshold = settings.hud_depth_threshold;
-        cb->hud_parallax_offset = settings.hud_parallax_offset;
-        cb->head_offset_x = head_offset_m ? head_offset_m[0] : 0.0f;
-        cb->head_offset_y = head_offset_m ? head_offset_m[1] : 0.0f;
-        cb->micro_parallax_strength = settings.micro_parallax_strength;
-        const bool lens_warped = (std::fabs(eff_k1) > 0.005f || std::fabs(eff_sx - 1.0f) > 0.015f);
-        cb->edge_dilation_px = std::clamp(settings.edge_dilation_px + (lens_warped ? 1 : 0), 0, 4);
-        cb->reversed_z = reversed_z ? 1u : 0u;
-        cb->log_depth = settings.depth_logarithmic ? 1u : 0u;
-        cb->flip_depth_y = settings.depth_flip_y ? 1u : 0u;
-        cb->hud_protection = settings.hud_protection ? 1u : 0u;
-        cb->has_valid_depth = has_valid_depth ? 1u : 0u;
-        cb->has_history = has_history_ ? 1u : 0u;
-        cb->preview_mode = static_cast<uint32_t>(settings.desktop_preview_mode);
-        cb->frame_index = static_cast<uint32_t>(next_frame);
-        cb->depth_vp_origin[0] = vp_ox;
-        cb->depth_vp_origin[1] = vp_oy;
-        cb->depth_vp_scale[0] = vp_sx;
-        cb->depth_vp_scale[1] = vp_sy;
-        cb->depth_align_scale[0] = eff_sx;
-        cb->depth_align_scale[1] = eff_sy;
-        cb->depth_align_offset[0] = eff_ox;
-        cb->depth_align_offset[1] = eff_oy;
-        cb->depth_lens_k1 = eff_k1;
-        cb->_pad_align[0] = cb->_pad_align[1] = cb->_pad_align[2] = 0.0f;
+        populate_stereo_gpu_cb(
+            *reinterpret_cast<StereoGpuCB*>(cb_mapped_ + 256ull * slot),
+            color_w, color_h, depth_w, depth_h, out_w, out_h,
+            depth, settings, align, head_offset_m, has_valid_depth, has_history_, next_frame);
 
-        // Step 2: Execute self-contained compute passes on our private command list
         if (FAILED(cmd_alloc_[slot]->Reset()) ||
             FAILED(cmd_list_->Reset(cmd_alloc_[slot].Get(), nullptr))) {
             return res;
@@ -558,7 +373,6 @@ public:
         const uint32_t gy = (out_h + 7u) / 8u;
         const uint32_t prev_slot = (slot + kRingSlots - 1) % kRingSlots;
 
-        // Transition inputs to NON_PIXEL_SHADER_RESOURCE and targets to UNORDERED_ACCESS
         {
             D3D12_RESOURCE_BARRIER b[6]{};
             UINT n = 0;
@@ -573,10 +387,9 @@ public:
             cmd_list_->ResourceBarrier(n, b);
         }
 
-        // Pass 1: CS_PrepareDepth
         cmd_list_->SetPipelineState(pso_prepare_.Get());
-        cmd_list_->SetComputeRootDescriptorTable(1, gpu_desc(0));
-        cmd_list_->SetComputeRootDescriptorTable(2, gpu_desc(2));
+        cmd_list_->SetComputeRootDescriptorTable(1, gpu_desc(kPass1SrvBase));
+        cmd_list_->SetComputeRootDescriptorTable(2, gpu_desc(kPass1UavBase));
         cmd_list_->Dispatch(gx, gy, 1);
 
         if (use_auto_align && !align_copy_pending_ &&
@@ -585,7 +398,7 @@ public:
             aligner_.should_sample(next_frame, last_align_dispatch_frame_))
         {
             cmd_list_->SetPipelineState(pso_align_.Get());
-            cmd_list_->SetComputeRootDescriptorTable(1, gpu_desc(0));
+            cmd_list_->SetComputeRootDescriptorTable(1, gpu_desc(kPass1SrvBase));
             cmd_list_->SetComputeRootDescriptorTable(2, gpu_desc(kAlignUavSlot));
             cmd_list_->Dispatch((DepthAligner::kGridWidth + 7u) / 8u, (DepthAligner::kGridHeight + 7u) / 8u, 1);
 
@@ -615,10 +428,9 @@ public:
             cmd_list_->ResourceBarrier(1, &b);
         }
 
-        // Pass 2: CS_StereoSynthesize (LDS-cached [64, 1, 1] scanline tiles)
         cmd_list_->SetPipelineState(pso_synth_.Get());
-        cmd_list_->SetComputeRootDescriptorTable(1, gpu_desc(3));
-        cmd_list_->SetComputeRootDescriptorTable(2, gpu_desc(5));
+        cmd_list_->SetComputeRootDescriptorTable(1, gpu_desc(kPass2SrvBase));
+        cmd_list_->SetComputeRootDescriptorTable(2, gpu_desc(kPass2UavBase));
         cmd_list_->Dispatch((out_w + 63u) / 64u, out_h, 1);
 
         {
@@ -629,7 +441,6 @@ public:
             cmd_list_->ResourceBarrier(2, b);
         }
 
-        // Pass 3: CS_TemporalInpaint
         const UINT inpaint_srv_base = kPass3Base + slot * kPass3Stride;
         const UINT inpaint_uav_base = inpaint_srv_base + 5u;
         cmd_list_->SetPipelineState(pso_inpaint_.Get());
@@ -637,10 +448,9 @@ public:
         cmd_list_->SetComputeRootDescriptorTable(2, gpu_desc(inpaint_uav_base));
         cmd_list_->Dispatch(gx, gy, 1);
 
-        // Optional Pass 4: Desktop Preview
         const bool do_preview =
             settings.desktop_preview_mode != static_cast<int32_t>(DesktopPreviewMode::Off) &&
-            is_rgba8_copy_compatible12(bb_desc.Format) &&
+            is_rgba8_copy_compatible(bb_desc.Format) &&
             bb_desc.SampleDesc.Count == 1;
         if (do_preview) {
             D3D12_RESOURCE_BARRIER b[2] = {
@@ -667,23 +477,20 @@ public:
                 make_transition(backbuffer, D3D12_RESOURCE_STATE_COPY_DEST, bb_d3d_state),
             };
             cmd_list_->ResourceBarrier(2, copy_out);
+        }
 
-            // Transition shared outputs back to COMMON for zero-copy cross-process read
+        // Cross-process / D3D11-interop requires shared D3D12 outputs in COMMON state before signaling.
+        const D3D12_RESOURCE_STATES shared_before = do_preview
+            ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        {
             D3D12_RESOURCE_BARRIER to_common[2] = {
-                make_transition(shared_left_[slot].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
-                make_transition(shared_right_[slot].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
-            };
-            cmd_list_->ResourceBarrier(2, to_common);
-        } else {
-            // Transition shared outputs to COMMON for cross-process / cross-API zero-copy read
-            D3D12_RESOURCE_BARRIER to_common[2] = {
-                make_transition(shared_left_[slot].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
-                make_transition(shared_right_[slot].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+                make_transition(shared_left_[slot].Get(), shared_before, D3D12_RESOURCE_STATE_COMMON),
+                make_transition(shared_right_[slot].Get(), shared_before, D3D12_RESOURCE_STATE_COMMON),
             };
             cmd_list_->ResourceBarrier(2, to_common);
         }
 
-        // Restore internal scratch resources to their persistent resting states
         {
             D3D12_RESOURCE_BARRIER restore[8]{};
             UINT n = 0;
@@ -711,18 +518,9 @@ public:
         frame_counter_ = next_frame;
         has_history_ = true;
 
-        out_pub.api = GraphicsApi::D3D12;
-        out_pub.adapter_luid_low = luid_low_;
-        out_pub.adapter_luid_high = luid_high_;
-        out_pub.eye_width = out_w;
-        out_pub.eye_height = out_h;
-        out_pub.dxgi_format = static_cast<uint32_t>(DXGI_FORMAT_R8G8B8A8_UNORM);
-        for (uint32_t i = 0; i < kRingSlots; ++i) {
-            out_pub.left_handles[i] = reinterpret_cast<uint64_t>(shared_left_handles_[i].get());
-            out_pub.right_handles[i] = reinterpret_cast<uint64_t>(shared_right_handles_[i].get());
-        }
-        out_pub.fence_handle = reinterpret_cast<uint64_t>(fence_handle_.get());
-        out_pub.resources_recreated = recreated;
+        populate_publish_info(
+            out_pub, GraphicsApi::D3D12, luid_low_, luid_high_, out_w, out_h,
+            shared_left_handles_, shared_right_handles_, fence_handle_, recreated);
 
         auto t1 = std::chrono::steady_clock::now();
         res.ok = true;
@@ -765,22 +563,19 @@ private:
     }
 
     void write_all_descriptors(bool has_valid_depth) {
-        const DXGI_FORMAT color_srv_fmt = to_color_srv_dxgi12(color_fmt_);
-        const DXGI_FORMAT depth_srv_fmt = has_valid_depth ? to_depth_srv_dxgi12(depth_fmt_) : DXGI_FORMAT_R32_FLOAT;
+        const DXGI_FORMAT color_srv_fmt = to_color_srv_dxgi(color_fmt_);
+        const DXGI_FORMAT depth_srv_fmt = has_valid_depth ? to_depth_srv_dxgi(depth_fmt_) : DXGI_FORMAT_R32_FLOAT;
         ID3D12Resource* depth_r = has_valid_depth ? depth_copy_.Get() : nullptr;
 
-        // Pass 1: [0] depth SRV, [1] color SRV, [2] prep_depth UAV
-        write_srv(0, depth_r, depth_srv_fmt);
-        write_srv(1, color_copy_.Get(), color_srv_fmt);
-        write_uav(2, prep_depth_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        write_srv(kPass1SrvBase + 0u, depth_r, depth_srv_fmt);
+        write_srv(kPass1SrvBase + 1u, color_copy_.Get(), color_srv_fmt);
+        write_uav(kPass1UavBase, prep_depth_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
 
-        // Pass 2: [3..4] color, prep_depth SRVs; [5..6] raw_L, raw_R UAVs
-        write_srv(3, color_copy_.Get(), color_srv_fmt);
-        write_srv(4, prep_depth_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-        write_uav(5, raw_left_.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
-        write_uav(6, raw_right_.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
+        write_srv(kPass2SrvBase + 0u, color_copy_.Get(), color_srv_fmt);
+        write_srv(kPass2SrvBase + 1u, prep_depth_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        write_uav(kPass2UavBase + 0u, raw_left_.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
+        write_uav(kPass2UavBase + 1u, raw_right_.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
 
-        // Pass 3 (all ring slots)
         for (UINT s = 0; s < kRingSlots; ++s) {
             const UINT prev_s = (s + kRingSlots - 1u) % kRingSlots;
             const UINT base = kPass3Base + s * kPass3Stride;
@@ -793,7 +588,6 @@ private:
             write_uav(base + 6u, shared_right_[s].Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
         }
 
-        // Pass 4 Preview (all ring slots)
         for (UINT s = 0; s < kRingSlots; ++s) {
             const UINT base = kPass4Base + s * kPass4Stride;
             write_srv(base + 0u, shared_left_[s].Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -885,7 +679,7 @@ private:
     }
 
     bool ensure_depth_copy(uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
-        const DXGI_FORMAT typeless = to_typeless_depth_dxgi12(fmt);
+        const DXGI_FORMAT typeless = to_typeless_depth_dxgi(fmt);
         if (depth_copy_ && depth_w_ == w && depth_h_ == h && depth_fmt_ == typeless) {
             return true;
         }
@@ -972,10 +766,10 @@ private:
     bool descriptors_dirty_ = true;
 };
 
-} // namespace
+}
 
 std::unique_ptr<IStereoDibrEngine> create_d3d12_stereo_engine() {
     return std::make_unique<StereoDibrD3D12>();
 }
 
-} // namespace depthxr
+}

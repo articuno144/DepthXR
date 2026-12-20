@@ -8,24 +8,6 @@ namespace depthxr {
 
 using namespace reshade::api;
 
-bool DepthTracker::is_depth_format(format fmt) noexcept {
-    switch (fmt) {
-        case format::d16_unorm:
-        case format::d16_unorm_s8_uint:
-        case format::d24_unorm_x8_uint:
-        case format::d24_unorm_s8_uint:
-        case format::d32_float:
-        case format::d32_float_s8_uint:
-        case format::r16_typeless:
-        case format::r24_g8_typeless:
-        case format::r32_typeless:
-        case format::r32_g8_typeless:
-            return true;
-        default:
-            return false;
-    }
-}
-
 bool DepthTracker::is_float_depth_format(format fmt) noexcept {
     switch (fmt) {
         case format::d32_float:
@@ -51,25 +33,6 @@ format DepthTracker::to_typeless_depth_format(format fmt) noexcept {
     }
 }
 
-format DepthTracker::to_srv_depth_format(format fmt) noexcept {
-    switch (fmt) {
-        case format::d16_unorm:
-        case format::r16_typeless:
-        case format::r16_unorm:          return format::r16_unorm;
-        case format::d24_unorm_s8_uint:
-        case format::d24_unorm_x8_uint:
-        case format::r24_g8_typeless:
-        case format::r24_unorm_x8_uint:  return format::r24_unorm_x8_uint;
-        case format::d32_float:
-        case format::r32_typeless:
-        case format::r32_float:          return format::r32_float;
-        case format::d32_float_s8_uint:
-        case format::r32_g8_typeless:
-        case format::r32_float_x8_uint:  return format::r32_float_x8_uint;
-        default:                         return format::r32_float;
-    }
-}
-
 bool DepthTracker::on_create_resource(
     device* dev,
     resource_desc& desc,
@@ -80,7 +43,7 @@ bool DepthTracker::on_create_resource(
     if (desc.type != resource_type::texture_2d) return false;
     if ((desc.usage & resource_usage::depth_stencil) == resource_usage::undefined) return false;
     if (desc.texture.width < 320 || desc.texture.height < 200) return false;
-    if (desc.texture.samples > 1) return false; // Leave MSAA depth formats untouched for safety
+    if (desc.texture.samples > 1) return false;
 
     bool modified = false;
     if ((desc.usage & resource_usage::shader_resource) == resource_usage::undefined) {
@@ -242,7 +205,6 @@ void DepthTracker::on_draw(command_list* cmd_list, uint32_t vertices, uint32_t i
     auto it_vp = cmd_bound_vp_.find(cmd_key);
     if (it_vp != cmd_bound_vp_.end() && it_vp->second.valid) {
         const auto& vp = it_vp->second;
-        // Ignore tiny shadow/HUD/minimap viewports (< 40% of depth texture size)
         if (vp.w >= static_cast<float>(it_res->second.width) * 0.40f &&
             vp.h >= static_cast<float>(it_res->second.height) * 0.40f) {
             it_res->second.last_draw_vp = vp;
@@ -352,12 +314,11 @@ void DepthTracker::on_clear_depth_stencil_view(
         tr.last_clear_depth = *depth;
         tr.has_clear_depth = true;
     }
-    // Reset current pass draws after clear so post-clear HUD draws don't mask main scene
     tr.draw_calls = 0;
     tr.vertices = 0;
 }
 
-SelectedDepthResult DepthTracker::finalize_frame(
+SelectedDepthResult DepthTracker::select_best_and_reset_frame(
     device* dev,
     uint32_t target_width,
     uint32_t target_height)
@@ -401,7 +362,6 @@ SelectedDepthResult DepthTracker::finalize_frame(
             continue;
         }
 
-        // Aspect ratio & resolution scoring (strongly prefers exact swapchain match or scaled render res)
         const double aspect = (tr.height > 0)
             ? static_cast<double>(tr.width) / static_cast<double>(tr.height)
             : 1.0;
@@ -409,7 +369,7 @@ SelectedDepthResult DepthTracker::finalize_frame(
 
         double score = 0.0;
         if (tr.sample_count > 1) {
-            score -= 5000.0; // Prefer resolved / single-sample depth
+            score -= 5000.0;
         }
         if (tr.width == target_width && tr.height == target_height) {
             score += 4000.0;
@@ -418,14 +378,12 @@ SelectedDepthResult DepthTracker::finalize_frame(
         } else if (aspect_diff < 0.15) {
             score += 800.0;
         } else {
-            // Square shadow maps (e.g., 2048x2048) get heavily penalized
             score -= 3000.0;
         }
 
         score += std::min<double>(static_cast<double>(eff_draws) * 18.0, 5000.0);
         score += std::min<double>(std::log2(static_cast<double>(eff_verts) + 1.0) * 120.0, 2500.0);
 
-        // Prefer 32-bit float or 24-bit depth buffers over 16-bit shadow maps
         if (tr.format == format::d32_float || tr.format == format::r32_typeless ||
             tr.format == format::d32_float_s8_uint || tr.format == format::r32_g8_typeless ||
             tr.format == format::d24_unorm_s8_uint || tr.format == format::r24_g8_typeless) {
@@ -483,7 +441,6 @@ SelectedDepthResult DepthTracker::finalize_frame(
                     : (device_has_clear_hint ? device_clear_reversed_z : is_float_depth_format(tr.format)));
         }
 
-        // Reset per-frame tracking counters
         tr.draw_calls = 0;
         tr.vertices = 0;
         tr.clear_count = 0;
@@ -535,4 +492,4 @@ resource DepthTracker::get_manual_override() const {
     return manual_override_;
 }
 
-} // namespace depthxr
+}

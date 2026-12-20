@@ -35,7 +35,6 @@ struct AddonGlobalState {
     SharedMemoryMapping<SharedMemoryBlock> ipc;
 
     device* active_device = nullptr;
-    device_api active_api = device_api::d3d11;
     std::string active_api_name = "Unknown";
     std::string game_exe_name;
     std::string addon_dir;
@@ -46,7 +45,6 @@ struct AddonGlobalState {
     uint32_t eye_width = 0;
     uint32_t eye_height = 0;
     uint64_t published_frames = 0;
-    uint64_t last_processed_frame_tick = 0;
     bool processed_in_finish_effects = false;
     bool has_valid_depth = false;
     bool prev_has_valid_depth = false;
@@ -101,19 +99,16 @@ bool is_host_running() {
 }
 
 std::wstring resolve_host_exe_path() {
-    // 1. Explicit path configured in DepthXR.json
     if (!g_state.settings.host_exe_path.empty()) {
         std::wstring p = utf8_to_wide(g_state.settings.host_exe_path);
         if (file_exists_w(p)) return p;
     }
 
-    // 2. DepthXRHost.exe sitting right next to DepthXR.addon64 / game dir
     if (!g_state.addon_dir.empty()) {
         std::filesystem::path local_host = std::filesystem::path(utf8_to_wide(g_state.addon_dir)) / L"DepthXRHost.exe";
         if (file_exists_w(local_host.wstring())) return local_host.wstring();
     }
 
-    // 3. Auto-registered path in HKCU\Software\DepthXR\HostPath (written by DepthXRHost & DepthXR Manager)
     HKEY hkey = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DepthXR", 0, KEY_READ, &hkey) == ERROR_SUCCESS) {
         wchar_t buf[MAX_PATH * 2] = {};
@@ -186,6 +181,24 @@ bool try_launch_host(bool manual) {
     return false;
 }
 
+void request_reconnect_or_launch_host(const char* toast_text) {
+    if (!is_host_running()) {
+        g_state.host_auto_launch_attempted = true;
+        try_launch_host(true);
+    } else if (g_state.ipc) {
+        g_state.ipc.get()->host.reconnect_seq.fetch_add(1, std::memory_order_acq_rel);
+        set_toast(toast_text, 3.5f);
+    }
+}
+
+void clear_ipc_producer_state() noexcept {
+    if (!g_state.ipc) return;
+    auto& a = g_state.ipc.get()->addon;
+    a.stereo_active.store(0, std::memory_order_release);
+    a.producer_heartbeat_ms.store(0, std::memory_order_release);
+    a.producer_pid.store(0, std::memory_order_release);
+}
+
 const char* api_to_string(device_api api) {
     switch (api) {
         case device_api::d3d9:   return "Direct3D 9 (unsupported)";
@@ -217,7 +230,6 @@ void init_ipc_and_profile() {
         std::string msg = "[DepthXR] Loaded per-game stereo profile: " + g_state.profile_path;
         reshade::log::message(reshade::log::level::info, msg.c_str());
     } else {
-        // Also check optional presets/<exe_stem>.json next to addon
         const auto stem = std::filesystem::path(g_state.game_exe_name).stem().string();
         const auto preset_path = (std::filesystem::path(game_dir) / "presets" / (stem + ".json")).string();
         if (ProfileStore::load(preset_path, g_state.settings)) {
@@ -246,7 +258,6 @@ void on_init_device(device* dev) {
         std::string msg = std::string("[DepthXR] Ignoring non-D3D11/12 device: ") + api_to_string(api);
         reshade::log::message(reshade::log::level::info, msg.c_str());
     }
-    // Engine is initialized lazily on the exact device owning the active SwapChain / effect_runtime!
 }
 
 void on_destroy_device(device* dev) {
@@ -331,7 +342,6 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
         if (eng && eng->initialize(dev)) {
             g_state.engine = std::move(eng);
             g_state.active_device = dev;
-            g_state.active_api = api;
             g_state.active_api_name = api_to_string(api);
             g_state.generation += 1;
         } else {
@@ -339,7 +349,6 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
         }
     }
 
-    // Handle quick in-game hotkeys
     if (runtime->is_key_pressed(VK_F9)) {
         g_state.settings.enabled = !g_state.settings.enabled;
         set_toast(g_state.settings.enabled ? "DepthXR: Stereo 3D Enabled (F9)" : "DepthXR: Stereo 3D Paused (F9)", 3.0f);
@@ -354,21 +363,15 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
         set_toast("DepthXR: Screen recentered to eye level & gaze (F11)", 3.0f);
     }
     if (runtime->is_key_pressed(VK_F12)) {
-        if (!is_host_running()) {
-            g_state.host_auto_launch_attempted = true;
-            try_launch_host(true);
-        } else if (g_state.ipc) {
-            g_state.ipc.get()->host.reconnect_seq.fetch_add(1, std::memory_order_acq_rel);
-            set_toast("DepthXR: Reconnecting PICO Space Pro 3D view (F12)...", 3.5f);
-        }
+        request_reconnect_or_launch_host("DepthXR: Reconnecting PICO Space Pro 3D view (F12)...");
     }
-    if (runtime->is_key_pressed(VK_PRIOR)) { // PageUp: grow screen size live
+    if (runtime->is_key_pressed(VK_PRIOR)) {
         g_state.settings.screen_width_m = std::clamp(g_state.settings.screen_width_m + 0.20f, 0.8f, 6.0f);
         char msg[96] = {};
         std::snprintf(msg, sizeof(msg), "DepthXR: Screen Width %.2f m (PageUp/PageDown)", g_state.settings.screen_width_m);
         set_toast(msg, 2.5f);
     }
-    if (runtime->is_key_pressed(VK_NEXT)) { // PageDown: shrink screen size live
+    if (runtime->is_key_pressed(VK_NEXT)) {
         g_state.settings.screen_width_m = std::clamp(g_state.settings.screen_width_m - 0.20f, 0.8f, 6.0f);
         char msg[96] = {};
         std::snprintf(msg, sizeof(msg), "DepthXR: Screen Width %.2f m (PageUp/PageDown)", g_state.settings.screen_width_m);
@@ -387,7 +390,6 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
         set_toast(msg, 2.5f);
     }
 
-    // FPS tracking
     const auto now_tp = std::chrono::steady_clock::now();
     const float dt_ms = std::chrono::duration<float, std::milli>(now_tp - g_state.last_frame_tp).count();
     g_state.last_frame_tp = now_tp;
@@ -396,16 +398,13 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
         g_state.game_fps = (g_state.game_fps < 1.0f) ? inst_fps : (g_state.game_fps * 0.92f + inst_fps * 0.08f);
     }
 
-    // Read current backbuffer & select best depth buffer for this frame
     const resource backbuffer = runtime->get_current_back_buffer();
     uint32_t bb_w = 0, bb_h = 0;
     runtime->get_screenshot_width_and_height(&bb_w, &bb_h);
-    const SelectedDepthResult depth = g_state.depth_tracker.finalize_frame(dev, bb_w, bb_h);
+    const SelectedDepthResult depth = g_state.depth_tracker.select_best_and_reset_frame(dev, bb_w, bb_h);
     g_state.last_depth_summary = depth.summary;
     g_state.has_valid_depth = (depth.resource.handle != 0);
 
-    // Diagnostic log on depth state transitions (invalid -> valid, resolution/format/snapshot change)
-    // plus periodic fallback when no depth is found yet, so ReShade.log always reveals exact depth candidates.
     char cur_depth_sig[96] = {};
     if (g_state.has_valid_depth) {
         std::snprintf(cur_depth_sig, sizeof(cur_depth_sig), "%ux%u_fmt%u_rz%u_snap%u",
@@ -459,7 +458,6 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
         return;
     }
 
-    // Read micro-head-parallax pose feedback from Host (if connected)
     float head_offset[3] = { 0.0f, 0.0f, 0.0f };
     bool headset_connected_now = false;
     if (g_state.ipc) {
@@ -494,7 +492,6 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
         ? res.gpu_submit_ms : (g_state.addon_gpu_ms * 0.9f + res.gpu_submit_ms * 0.1f);
     g_state.published_frames = res.published_frame_index;
 
-    // Publish frame handles & live telemetry to SharedMemory IPC
     if (g_state.ipc) {
         auto& a = g_state.ipc.get()->addon;
         a.magic = kIpcMagic;
@@ -544,7 +541,6 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
         a.producer_heartbeat_ms.store(now_ms(), std::memory_order_relaxed);
         a.latest_frame_index.store(res.published_frame_index, std::memory_order_release);
 
-        // Zero-click auto-launch: once the game publishes its first stereo frames, ensure DepthXRHost.exe is running
         if (!g_state.host_auto_launch_attempted &&
             g_state.settings.auto_launch_host &&
             g_state.published_frames >= 3)
@@ -573,7 +569,6 @@ void on_draw_overlay(effect_runtime*) {
     ui.settings = &g_state.settings;
     ui.depth_tracker = &g_state.depth_tracker;
     ui.ipc_shm = g_state.ipc.get();
-    ui.profile_path = g_state.profile_path;
     ui.active_api_name = g_state.active_api_name;
     ui.last_depth_summary = g_state.last_depth_summary;
     ui.depth_align_status = g_state.engine ? g_state.engine->get_depth_align_status() : std::string("Initializing...");
@@ -603,13 +598,7 @@ void on_draw_overlay(effect_runtime*) {
         set_toast("DepthXR: Screen recentered to eye level & gaze.", 3.0f);
     }
     if (ui.request_reconnect_vr) {
-        if (!is_host_running()) {
-            g_state.host_auto_launch_attempted = true;
-            try_launch_host(true);
-        } else if (g_state.ipc) {
-            g_state.ipc.get()->host.reconnect_seq.fetch_add(1, std::memory_order_acq_rel);
-            set_toast("DepthXR: Reconnecting PICO Space Pro 3D view...", 3.5f);
-        }
+        request_reconnect_or_launch_host("DepthXR: Reconnecting PICO Space Pro 3D view...");
     }
     if (ui.request_launch_host) {
         g_state.host_auto_launch_attempted = true;
@@ -647,7 +636,7 @@ void on_reshade_hud_overlay(effect_runtime*) {
     ImGui::End();
 }
 
-} // namespace
+}
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpvReserved) {
     switch (fdwReason) {
@@ -705,19 +694,13 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpvReserved) {
                         g_state.engine.reset();
                     }
                     if (g_state.ipc) {
-                        auto& a = g_state.ipc.get()->addon;
-                        a.stereo_active.store(0, std::memory_order_release);
-                        a.producer_heartbeat_ms.store(0, std::memory_order_release);
-                        a.producer_pid.store(0, std::memory_order_release);
+                        clear_ipc_producer_state();
                         g_state.ipc.close();
                     }
                 }
                 reshade::unregister_addon(hModule);
-            } else if (g_state.ipc) {
-                auto& a = g_state.ipc.get()->addon;
-                a.stereo_active.store(0, std::memory_order_release);
-                a.producer_heartbeat_ms.store(0, std::memory_order_release);
-                a.producer_pid.store(0, std::memory_order_release);
+            } else {
+                clear_ipc_producer_state();
             }
             break;
     }

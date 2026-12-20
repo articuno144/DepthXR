@@ -44,11 +44,9 @@ struct StereoGpuCB {
     uint32_t preview_mode;
     uint32_t frame_index;
 
-    // Active D3D11/D3D12 sub-viewport rect inside the depth texture (DRS / FSR / ScreenPercentage)
     float depth_vp_origin[2];
     float depth_vp_scale[2];
 
-    // Color-to-Depth UV alignment (auto-calibrated or manual overscan scale / offset / radial lens)
     float depth_align_scale[2];
     float depth_align_offset[2];
 
@@ -101,4 +99,4 @@ public:
 std::unique_ptr<IStereoDibrEngine> create_d3d11_stereo_engine();
 std::unique_ptr<IStereoDibrEngine> create_d3d12_stereo_engine();
 
-} // namespace depthxr
+}

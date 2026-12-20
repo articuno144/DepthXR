@@ -13,4 +13,4 @@ public:
     static bool save(const std::string& path, const StereoSettings& settings);
 };
 
-} // namespace depthxr
+}
