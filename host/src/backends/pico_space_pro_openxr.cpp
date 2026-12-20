@@ -392,6 +392,8 @@ bool PicoSpaceProOpenXRBackend::initialize(
 
     session_state_ = XR_SESSION_STATE_IDLE;
     session_running_ = false;
+    session_lost_ = false;
+    session_lost_reason_.clear();
     recenter_origin_[0] = 0.0f;
     recenter_origin_[1] = 1.35f;
     recenter_origin_[2] = 0.0f;
@@ -402,6 +404,11 @@ bool PicoSpaceProOpenXRBackend::initialize(
     had_valid_input_ = false;
     valid_pose_wait_frames_ = 0;
     poll_xr_events();
+    if (session_lost_) {
+        out_error = session_lost_reason_;
+        shutdown();
+        return false;
+    }
 
     const bool is_steamvr_rt = (runtime_name_.find("SteamVR") != std::string::npos);
     // Real-hardware verified on PICO Space Pro:
@@ -430,35 +437,77 @@ bool PicoSpaceProOpenXRBackend::initialize(
     return true;
 }
 
+void PicoSpaceProOpenXRBackend::mark_session_lost(std::string reason) {
+    if (session_lost_) return;
+    session_lost_ = true;
+    session_lost_reason_ = std::move(reason);
+    session_running_ = false;
+    std::fprintf(stderr, "[PicoSpaceProOpenXR] %s -> releasing the headset.\n", session_lost_reason_.c_str());
+    std::fflush(stderr);
+}
+
 void PicoSpaceProOpenXRBackend::poll_xr_events() {
     if (xr_instance_ == XR_NULL_HANDLE) return;
 
-    XrEventDataBuffer ev{ XR_TYPE_EVENT_DATA_BUFFER };
-    while (xrPollEvent(xr_instance_, &ev) == XR_SUCCESS) {
-        if (ev.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
-            const auto* sc = reinterpret_cast<const XrEventDataSessionStateChanged*>(&ev);
-            session_state_ = sc->state;
-            std::printf("[PicoSpaceProOpenXR] Session state -> %d\n", static_cast<int>(session_state_));
-            std::fflush(stdout);
-            if (session_state_ == XR_SESSION_STATE_READY && !session_running_) {
-                XrSessionBeginInfo sbi{ XR_TYPE_SESSION_BEGIN_INFO };
-                sbi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
-                if (XR_SUCCEEDED(xrBeginSession(xr_session_, &sbi))) {
-                    session_running_ = true;
-                    need_recenter_ = true;
-                    valid_pose_wait_frames_ = 0;
-                    std::printf("[PicoSpaceProOpenXR] xrBeginSession succeeded (streaming active).\n");
-                    std::fflush(stdout);
-                }
-            } else if (session_state_ == XR_SESSION_STATE_FOCUSED) {
+    for (;;) {
+        XrEventDataBuffer ev{ XR_TYPE_EVENT_DATA_BUFFER };
+        const XrResult r = xrPollEvent(xr_instance_, &ev);
+        if (r == XR_EVENT_UNAVAILABLE) {
+            return;
+        }
+        if (XR_FAILED(r)) {
+            mark_session_lost("xrPollEvent failed: " + xr_result_str(xr_instance_, r));
+            return;
+        }
+
+        if (ev.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
+            mark_session_lost("OpenXR instance loss pending");
+            return;
+        }
+        if (ev.type != XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+            continue;
+        }
+
+        const auto* sc = reinterpret_cast<const XrEventDataSessionStateChanged*>(&ev);
+        session_state_ = sc->state;
+        std::printf("[PicoSpaceProOpenXR] Session state -> %d\n", static_cast<int>(session_state_));
+        std::fflush(stdout);
+
+        if (session_state_ == XR_SESSION_STATE_READY && !session_running_) {
+            XrSessionBeginInfo sbi{ XR_TYPE_SESSION_BEGIN_INFO };
+            sbi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+            const XrResult begin_r = xrBeginSession(xr_session_, &sbi);
+            if (XR_SUCCEEDED(begin_r)) {
+                session_running_ = true;
                 need_recenter_ = true;
                 valid_pose_wait_frames_ = 0;
-            } else if (session_state_ == XR_SESSION_STATE_STOPPING && session_running_) {
-                xrEndSession(xr_session_);
+                std::printf("[PicoSpaceProOpenXR] xrBeginSession succeeded (streaming active).\n");
+                std::fflush(stdout);
+            } else {
+                std::fprintf(stderr, "[PicoSpaceProOpenXR] xrBeginSession failed: %s\n",
+                    xr_result_str(xr_instance_, begin_r).c_str());
+                std::fflush(stderr);
+            }
+        } else if (session_state_ == XR_SESSION_STATE_FOCUSED) {
+            need_recenter_ = true;
+            valid_pose_wait_frames_ = 0;
+        } else if (session_state_ == XR_SESSION_STATE_STOPPING) {
+            if (session_running_) {
+                const XrResult end_r = xrEndSession(xr_session_);
+                if (XR_FAILED(end_r)) {
+                    std::fprintf(stderr, "[PicoSpaceProOpenXR] xrEndSession failed: %s\n",
+                        xr_result_str(xr_instance_, end_r).c_str());
+                    std::fflush(stderr);
+                }
                 session_running_ = false;
             }
+        } else if (session_state_ == XR_SESSION_STATE_LOSS_PENDING) {
+            mark_session_lost("OpenXR session loss pending");
+            return;
+        } else if (session_state_ == XR_SESSION_STATE_EXITING) {
+            mark_session_lost("OpenXR runtime ended the session (EXITING)");
+            return;
         }
-        ev = { XR_TYPE_EVENT_DATA_BUFFER };
     }
 }
 
@@ -676,6 +725,12 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
     }
 
     poll_xr_events();
+    if (session_lost_) {
+        out_telemetry.connected = false;
+        out_telemetry.session_active = false;
+        out_telemetry.status_message = session_lost_reason_;
+        return false;
+    }
     out_telemetry.connected = (xr_session_ != XR_NULL_HANDLE);
     out_telemetry.session_active = session_running_;
 
@@ -954,6 +1009,8 @@ void PicoSpaceProOpenXRBackend::shutdown() {
         xr_instance_ = XR_NULL_HANDLE;
     }
     session_state_ = XR_SESSION_STATE_UNKNOWN;
+    session_lost_ = false;
+    session_lost_reason_.clear();
     xr_system_id_ = XR_NULL_SYSTEM_ID;
     d3d11_device_ = nullptr;
     d3d11_context_ = nullptr;

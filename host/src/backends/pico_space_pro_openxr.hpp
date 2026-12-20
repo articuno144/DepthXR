@@ -53,6 +53,7 @@ private:
     bool ensure_swapchains(uint32_t width, uint32_t height, std::string& out_error);
     void destroy_swapchains();
     void poll_xr_events();
+    void mark_session_lost(std::string reason);
     bool copy_into_swapchain(EyeSwapchain& sc, ID3D11Texture2D* src_tex, bool flip_x, bool flip_y);
     bool ensure_flip_resources(uint32_t width, uint32_t height, DXGI_FORMAT fmt);
     void destroy_flip_resources();
@@ -70,6 +71,8 @@ private:
 
     XrSessionState session_state_ = XR_SESSION_STATE_UNKNOWN;
     bool session_running_ = false;
+    bool session_lost_ = false;
+    std::string session_lost_reason_;
     bool cylinder_supported_ = false;
     bool overlay_active_ = false;
     XrEnvironmentBlendMode chosen_blend_mode_ = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
