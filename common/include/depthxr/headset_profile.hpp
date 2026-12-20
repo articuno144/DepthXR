@@ -134,4 +134,4 @@ inline bool load_headset_profile_from_json(const std::string& path, HeadsetProfi
     }
 }
 
-} // namespace depthxr
+}

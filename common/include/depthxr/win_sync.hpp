@@ -10,7 +10,6 @@
 
 #include <chrono>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -97,22 +96,6 @@ public:
         return true;
     }
 
-    bool open_existing(const wchar_t* name) noexcept {
-        close();
-        HANDLE h = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
-        if (!h) return false;
-
-        void* ptr = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(T));
-        if (!ptr) {
-            CloseHandle(h);
-            return false;
-        }
-
-        mapping_.reset(h);
-        view_ = static_cast<T*>(ptr);
-        return true;
-    }
-
     void close() noexcept {
         if (view_) {
             UnmapViewOfFile(view_);
@@ -130,8 +113,6 @@ private:
     T* view_ = nullptr;
 };
 
-// Duplicate a Windows NT handle (shared GPU texture or shared GPU fence) from another process
-// running in the same desktop session (no Administrator privileges required).
 inline bool duplicate_handle_from_process(
     uint32_t source_pid,
     uint64_t source_handle_value,
@@ -178,4 +159,4 @@ inline std::string get_current_exe_filename() {
     return (slash != std::string::npos) ? full.substr(slash + 1) : full;
 }
 
-} // namespace depthxr
+}

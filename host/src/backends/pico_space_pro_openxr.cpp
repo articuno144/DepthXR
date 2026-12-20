@@ -52,30 +52,6 @@ std::string xr_result_str(XrInstance inst, XrResult r) {
     return num;
 }
 
-std::string read_active_openxr_runtime_json() {
-    // 1. Environment override (standard Khronos OpenXR loader convention)
-    char env_buf[MAX_PATH] = {};
-    const DWORD env_len = GetEnvironmentVariableA("XR_RUNTIME_JSON", env_buf, MAX_PATH);
-    if (env_len > 0 && env_len < MAX_PATH) {
-        return std::string("XR_RUNTIME_JSON=") + env_buf;
-    }
-
-    // 2. System registry key
-    HKEY hkey = nullptr;
-    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Khronos\\OpenXR\\1", 0, KEY_READ, &hkey) == ERROR_SUCCESS) {
-        char val[MAX_PATH] = {};
-        DWORD size = sizeof(val);
-        DWORD type = 0;
-        if (RegQueryValueExA(hkey, "ActiveRuntime", nullptr, &type, reinterpret_cast<LPBYTE>(val), &size) == ERROR_SUCCESS &&
-            (type == REG_SZ || type == REG_EXPAND_SZ)) {
-            RegCloseKey(hkey);
-            return std::string("ActiveRuntime=") + val;
-        }
-        RegCloseKey(hkey);
-    }
-    return "";
-}
-
 std::vector<DWORD> find_pids_by_name(const wchar_t* target_exe) {
     std::vector<DWORD> pids;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -105,7 +81,7 @@ bool recover_hung_steamvr_if_needed(std::string& out_error) {
     if (!is_steamvr) return true;
 
     const auto vr_pids = find_pids_by_name(L"vrserver.exe");
-    if (vr_pids.empty()) return true; // Not running yet -> xrCreateInstance will launch cleanly
+    if (vr_pids.empty()) return true;
 
     // Healthy vrserver responds to SteamVR_Namespace in < 4 ms; > 1.2 s proves a deadlock!
     if (WaitNamedPipeA("\\\\.\\pipe\\SteamVR_Namespace", 1200) != FALSE) {
@@ -113,7 +89,7 @@ bool recover_hung_steamvr_if_needed(std::string& out_error) {
     }
     const DWORD err = GetLastError();
     if (err != ERROR_SEM_TIMEOUT && err != ERROR_FILE_NOT_FOUND) {
-        return true; // Unknown transient error; let xrCreateInstance handle normally
+        return true;
     }
 
     static auto s_last_reset_tp = std::chrono::steady_clock::now() - std::chrono::seconds(60);
@@ -156,7 +132,29 @@ bool recover_hung_steamvr_if_needed(std::string& out_error) {
     return true;
 }
 
-} // namespace
+}
+
+std::string read_active_openxr_runtime_json() {
+    char env_buf[MAX_PATH] = {};
+    const DWORD env_len = GetEnvironmentVariableA("XR_RUNTIME_JSON", env_buf, MAX_PATH);
+    if (env_len > 0 && env_len < MAX_PATH) {
+        return std::string("XR_RUNTIME_JSON=") + env_buf;
+    }
+
+    HKEY hkey = nullptr;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Khronos\\OpenXR\\1", 0, KEY_READ, &hkey) == ERROR_SUCCESS) {
+        char val[MAX_PATH] = {};
+        DWORD size = sizeof(val);
+        DWORD type = 0;
+        if (RegQueryValueExA(hkey, "ActiveRuntime", nullptr, &type, reinterpret_cast<LPBYTE>(val), &size) == ERROR_SUCCESS &&
+            (type == REG_SZ || type == REG_EXPAND_SZ) && val[0] != '\0') {
+            RegCloseKey(hkey);
+            return std::string("ActiveRuntime=") + val;
+        }
+        RegCloseKey(hkey);
+    }
+    return "";
+}
 
 PicoSpaceProOpenXRBackend::PicoSpaceProOpenXRBackend()
     : profile_(make_pico_space_pro_profile()) {}
@@ -224,7 +222,6 @@ bool PicoSpaceProOpenXRBackend::initialize(
         }
     }
 
-    // 1. Discover extensions
     uint32_t ext_count = 0;
     XrResult r = xrEnumerateInstanceExtensionProperties(nullptr, 0, &ext_count, nullptr);
     if (XR_FAILED(r)) {
@@ -260,7 +257,6 @@ bool PicoSpaceProOpenXRBackend::initialize(
         overlay_active_ = true;
     }
 
-    // 2. Create OpenXR Instance (self-heal if an orphaned SteamVR vrserver pipe is deadlocked!)
     if (!recover_hung_steamvr_if_needed(out_error)) {
         return false;
     }
@@ -287,7 +283,6 @@ bool PicoSpaceProOpenXRBackend::initialize(
         runtime_name_ = "OpenXR Runtime";
     }
 
-    // 3. Get HMD System
     XrSystemGetInfo sgi{ XR_TYPE_SYSTEM_GET_INFO };
     sgi.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     r = xrGetSystem(xr_instance_, &sgi, &xr_system_id_);
@@ -313,7 +308,6 @@ bool PicoSpaceProOpenXRBackend::initialize(
         return false;
     }
 
-    // 5. Create OpenXR Session bound to Host's D3D11 device (same GPU LUID as game!)
     XrGraphicsBindingD3D11KHR binding{ XR_TYPE_GRAPHICS_BINDING_D3D11_KHR };
     binding.device = d3d11_device_;
 
@@ -327,7 +321,6 @@ bool PicoSpaceProOpenXRBackend::initialize(
     sci.systemId = xr_system_id_;
     r = xrCreateSession(xr_instance_, &sci, &xr_session_);
     if (XR_FAILED(r) && overlay_active_) {
-        // Fallback to regular session if runtime declines overlay creation
         overlay_active_ = false;
         sci.next = &binding;
         r = xrCreateSession(xr_instance_, &sci, &xr_session_);
@@ -338,7 +331,6 @@ bool PicoSpaceProOpenXRBackend::initialize(
         return false;
     }
 
-    // 5b. Query supported environment blend modes (prefer ALPHA_BLEND for passthrough surround if available)
     chosen_blend_mode_ = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     uint32_t blend_count = 0;
     if (XR_SUCCEEDED(xrEnumerateEnvironmentBlendModes(
@@ -368,7 +360,6 @@ bool PicoSpaceProOpenXRBackend::initialize(
         }
     }
 
-    // 6. Pick swapchain DXGI format supported by runtime
     uint32_t fmt_count = 0;
     xrEnumerateSwapchainFormats(xr_session_, 0, &fmt_count, nullptr);
     std::vector<int64_t> fmts(fmt_count);
@@ -391,21 +382,12 @@ bool PicoSpaceProOpenXRBackend::initialize(
         }
     }
 
-    // 7. Create LOCAL & VIEW reference spaces (LOCAL anchors the virtual cinema screen; VIEW reads live head pose)
     XrReferenceSpaceCreateInfo rsci{ XR_TYPE_REFERENCE_SPACE_CREATE_INFO };
     rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
     rsci.poseInReferenceSpace = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f } };
     r = xrCreateReferenceSpace(xr_session_, &rsci, &local_space_);
     if (XR_FAILED(r)) {
         out_error = "xrCreateReferenceSpace(LOCAL) failed: " + xr_result_str(xr_instance_, r);
-        shutdown();
-        return false;
-    }
-
-    rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
-    r = xrCreateReferenceSpace(xr_session_, &rsci, &view_space_);
-    if (XR_FAILED(r)) {
-        out_error = "xrCreateReferenceSpace(VIEW) failed: " + xr_result_str(xr_instance_, r);
         shutdown();
         return false;
     }
@@ -423,19 +405,12 @@ bool PicoSpaceProOpenXRBackend::initialize(
     valid_pose_wait_frames_ = 0;
     poll_xr_events();
 
-    const bool is_pico_streaming_rt =
-        (runtime_name_.find("PICO") != std::string::npos &&
-         runtime_name_.find("Loopback") == std::string::npos);
     const bool is_steamvr_rt = (runtime_name_.find("SteamVR") != std::string::npos);
     // Real-hardware verified on PICO Space Pro:
     // - Native PICO XR Runtime (PICO Connect Lab -> OpenXR) uses standard top-left D3D11 UVs (no flip needed).
     // - SteamVR OpenXR D3D11 Quad/Cylinder layers invert X/Y UVs (live toggleable via X / Y or ImGui).
-    const bool auto_flip_x =
-        (cfg_.flip_x_override == 1) ||
-        (cfg_.flip_x_override < 0 && is_steamvr_rt);
-    const bool auto_flip_y =
-        (cfg_.flip_y_override == 1) ||
-        (cfg_.flip_y_override < 0 && is_steamvr_rt);
+    const bool auto_flip_x = resolve_flip_override(cfg_.flip_x_override, FlipOverride::Auto, is_steamvr_rt);
+    const bool auto_flip_y = resolve_flip_override(cfg_.flip_y_override, FlipOverride::Auto, is_steamvr_rt);
 
     const char* blend_str =
         (chosen_blend_mode_ == XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND) ? "ALPHA_BLEND" :
@@ -474,7 +449,6 @@ void PicoSpaceProOpenXRBackend::poll_xr_events() {
                     std::fflush(stdout);
                 }
             } else if (session_state_ == XR_SESSION_STATE_FOCUSED) {
-                // Re-anchor to exact eye height & facing yaw whenever user puts headset on / session gains focus
                 need_recenter_ = true;
                 valid_pose_wait_frames_ = 0;
             } else if (session_state_ == XR_SESSION_STATE_STOPPING && session_running_) {
@@ -633,7 +607,6 @@ bool PicoSpaceProOpenXRBackend::copy_into_swapchain(EyeSwapchain& sc, ID3D11Text
         return false;
     }
 
-    // Zero-copy GPU-to-GPU copy (with optional bit-exact GPU FlipX / FlipY)
     ID3D11Texture2D* dst_tex = sc.images[img_idx].texture;
     if (dst_tex) {
         bool flipped = false;
@@ -711,7 +684,6 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
 
     const bool has_valid_input = (frame.left_texture != nullptr && frame.right_texture != nullptr && frame.width > 0 && frame.height > 0);
     if (has_valid_input && !had_valid_input_) {
-        // Automatically recenter at exact eye height & facing yaw the instant a game starts!
         need_recenter_ = true;
         valid_pose_wait_frames_ = 0;
     }
@@ -725,7 +697,6 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
         }
     }
 
-    // 1. OpenXR Frame Timing (always pump even while waiting for game so headset stays synchronized)
     XrFrameWaitInfo fwi{ XR_TYPE_FRAME_WAIT_INFO };
     XrFrameState fs{ XR_TYPE_FRAME_STATE };
     if (XR_FAILED(xrWaitFrame(xr_session_, &fwi, &fs))) {
@@ -739,7 +710,6 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
         return false;
     }
 
-    // 2. Always query live head pose for eye-level + gaze-yaw screen anchoring (and optional micro-parallax)
     if (fs.predictedDisplayTime > 0) {
         XrViewLocateInfo vli{ XR_TYPE_VIEW_LOCATE_INFO };
         vli.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
@@ -788,7 +758,6 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
                     recenter_origin_[1] = cy;
                     recenter_origin_[2] = cz;
                     if (ori_valid) {
-                        // Local forward (0, 0, -1) rotated by quaternion q
                         const float fx = -2.0f * (q.x * q.z + q.w * q.y);
                         const float fz = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
                         const float flen = std::sqrt(fx * fx + fz * fz);
@@ -808,7 +777,6 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
             }
 
             if (cfg_.enable_pose_feedback && recenter_valid_) {
-                // Project head offset into the anchored screen's local right/up/back basis
                 const float ox = cx - recenter_origin_[0];
                 const float oy = cy - recenter_origin_[1];
                 const float oz = cz - recenter_origin_[2];
@@ -825,7 +793,6 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
         }
     }
 
-    // 3. Submit Left & Right eye composition layers
     std::vector<const XrCompositionLayerBaseHeader*> layers;
     XrCompositionLayerQuad quad_l{ XR_TYPE_COMPOSITION_LAYER_QUAD };
     XrCompositionLayerQuad quad_r{ XR_TYPE_COMPOSITION_LAYER_QUAD };
@@ -834,16 +801,10 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
 
     if (fs.shouldRender && has_valid_input) {
         const bool use_cyl = (cylinder_supported_ && frame.screen.use_curved_screen);
-        const bool is_pico_streaming_rt =
-            (runtime_name_.find("PICO") != std::string::npos &&
-             runtime_name_.find("Loopback") == std::string::npos);
         const bool is_steamvr_rt = (runtime_name_.find("SteamVR") != std::string::npos);
 
-        // Effective FlipX / FlipY / SwapEyes: explicit in-game override > host CLI/live hotkey > runtime auto
-        const int32_t eff_fx = (frame.screen.flip_x_override >= 0) ? frame.screen.flip_x_override : cfg_.flip_x_override;
-        const int32_t eff_fy = (frame.screen.flip_y_override >= 0) ? frame.screen.flip_y_override : cfg_.flip_y_override;
-        const bool flip_x = (eff_fx == 1) || (eff_fx < 0 && is_steamvr_rt);
-        const bool flip_y = (eff_fy == 1) || (eff_fy < 0 && is_steamvr_rt);
+        const bool flip_x = resolve_flip_override(frame.screen.flip_x_override, cfg_.flip_x_override, is_steamvr_rt);
+        const bool flip_y = resolve_flip_override(frame.screen.flip_y_override, cfg_.flip_y_override, is_steamvr_rt);
         const bool swap_eyes = (frame.screen.swap_eyes != cfg_.swap_eyes);
 
         ID3D11Texture2D* src_left = swap_eyes ? frame.right_texture : frame.left_texture;
@@ -872,10 +833,10 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
         if (ready_to_present)
         {
             const float aspect = static_cast<float>(frame.width) / std::max<float>(static_cast<float>(frame.height), 1.0f);
-            const float screen_w = std::clamp(frame.screen.width_m + cfg_.width_scale_offset_m, 0.8f, 6.0f);
+            const float screen_w = std::clamp(frame.screen.width_m, 0.8f, 6.0f);
             const float screen_h = screen_w / std::max(aspect, 0.25f);
             const float dist = std::clamp(frame.screen.distance_m, 0.8f, 8.0f);
-            const float height_off = std::clamp(frame.screen.height_offset_m + cfg_.height_offset_m, -1.5f, 1.5f);
+            const float height_off = std::clamp(frame.screen.height_offset_m, -1.5f, 1.5f);
             const XrRect2Di full_rect{ { 0, 0 }, { static_cast<int32_t>(frame.width), static_cast<int32_t>(frame.height) } };
 
             const float fwd_x = -std::sin(recenter_yaw_);
@@ -968,10 +929,6 @@ void PicoSpaceProOpenXRBackend::recenter() {
 void PicoSpaceProOpenXRBackend::shutdown() {
     destroy_flip_resources();
     destroy_swapchains();
-    if (view_space_ != XR_NULL_HANDLE) {
-        xrDestroySpace(view_space_);
-        view_space_ = XR_NULL_HANDLE;
-    }
     if (local_space_ != XR_NULL_HANDLE) {
         xrDestroySpace(local_space_);
         local_space_ = XR_NULL_HANDLE;
@@ -994,4 +951,4 @@ void PicoSpaceProOpenXRBackend::shutdown() {
     d3d11_context_ = nullptr;
 }
 
-} // namespace depthxr
+}

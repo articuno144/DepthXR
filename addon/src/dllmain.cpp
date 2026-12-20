@@ -518,8 +518,8 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
         a.screen_curve_radius_m = g_state.settings.screen_curve_radius_m;
         a.use_curved_screen = g_state.settings.use_curved_screen ? 1u : 0u;
         a.screen_height_offset_m = g_state.settings.screen_height_offset_m;
-        a.xr_flip_x = g_state.settings.xr_flip_x;
-        a.xr_flip_y = g_state.settings.xr_flip_y;
+        a.xr_flip_x = static_cast<int32_t>(g_state.settings.xr_flip_x);
+        a.xr_flip_y = static_cast<int32_t>(g_state.settings.xr_flip_y);
         a.xr_swap_eyes = g_state.settings.xr_swap_eyes ? 1u : 0u;
 
         a.has_valid_depth = g_state.has_valid_depth ? 1u : 0u;

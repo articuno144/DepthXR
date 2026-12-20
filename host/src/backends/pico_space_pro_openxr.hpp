@@ -16,13 +16,8 @@
 
 namespace depthxr {
 
-// Primary Headset Backend: PICO Space Pro via Khronos OpenXR
-// Supports:
-//  - PICO Connect (DisplayPort Beta & Wi-Fi 7 Foveated Streaming)
-//  - Virtual Desktop / SteamVR OpenXR runtimes
-//  - Independent Left & Right Eye Swapchains (zero-copy GPU blits)
-//  - Stereo Curved Cylinder Layer (XR_KHR_composition_layer_cylinder) with flat Quad Layer fallback
-//  - Live head-pose micro-parallax & IPD telemetry feedback over IPC
+std::string read_active_openxr_runtime_json();
+
 class PicoSpaceProOpenXRBackend final : public IHeadsetBackend {
 public:
     PicoSpaceProOpenXRBackend();
@@ -72,7 +67,6 @@ private:
     XrSystemId xr_system_id_ = XR_NULL_SYSTEM_ID;
     XrSession xr_session_ = XR_NULL_HANDLE;
     XrSpace local_space_ = XR_NULL_HANDLE;
-    XrSpace view_space_ = XR_NULL_HANDLE;
 
     XrSessionState session_state_ = XR_SESSION_STATE_UNKNOWN;
     bool session_running_ = false;
@@ -110,4 +104,4 @@ private:
     float smoothed_frame_ms_ = 11.1f;
 };
 
-} // namespace depthxr
+}

@@ -13,6 +13,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -50,21 +51,8 @@ void register_host_exe_path_in_registry() {
 }
 
 void auto_configure_pico_openxr_runtime() {
-    char env_buf[MAX_PATH] = {};
-    if (GetEnvironmentVariableA("XR_RUNTIME_JSON", env_buf, MAX_PATH) > 0) {
-        return; // Respect explicit user override
-    }
-    HKEY hkey = nullptr;
-    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Khronos\\OpenXR\\1", 0, KEY_READ, &hkey) == ERROR_SUCCESS) {
-        char val[MAX_PATH] = {};
-        DWORD size = sizeof(val);
-        DWORD type = 0;
-        const bool has_reg = (RegQueryValueExA(hkey, "ActiveRuntime", nullptr, &type, reinterpret_cast<LPBYTE>(val), &size) == ERROR_SUCCESS &&
-                              (type == REG_SZ || type == REG_EXPAND_SZ) && val[0] != '\0');
-        RegCloseKey(hkey);
-        if (has_reg) {
-            return; // System OpenXR runtime is already configured
-        }
+    if (!depthxr::read_active_openxr_runtime_json().empty()) {
+        return;
     }
 
     const char* candidates[] = {
@@ -113,7 +101,7 @@ bool load_external_plugin(const std::string& dll_path) {
 
 void print_usage() {
     std::printf(
-        "DepthXRHost v1.0.0 - Zero-Copy Stereo 3D OpenXR Bridge Host\n"
+        "DepthXRHost v1.0.2 - Zero-Copy Stereo 3D OpenXR Bridge Host\n"
         "Usage: DepthXRHost.exe [options]\n\n"
         "Options:\n"
         "  --backend <id>           Headset backend ID (default: pico_space_pro)\n"
@@ -143,7 +131,7 @@ void print_usage() {
     );
 }
 
-} // namespace
+}
 
 int main(int argc, char** argv) {
     std::signal(SIGINT, signal_handler);
@@ -165,6 +153,7 @@ int main(int argc, char** argv) {
     uint64_t exit_after_depth_frames = 0;
     double timeout_sec = 0.0;
     float cli_width_override = 0.0f;
+    float cli_height_offset_m = 0.0f;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -190,19 +179,19 @@ int main(int argc, char** argv) {
             init_cfg.prefer_overlay_window = true;
             init_cfg.prefer_passthrough_blend = true;
         } else if (arg == "--flip-x") {
-            init_cfg.flip_x_override = 1;
+            init_cfg.flip_x_override = depthxr::FlipOverride::On;
         } else if (arg == "--no-flip-x") {
-            init_cfg.flip_x_override = 0;
+            init_cfg.flip_x_override = depthxr::FlipOverride::Off;
         } else if (arg == "--flip-y") {
-            init_cfg.flip_y_override = 1;
+            init_cfg.flip_y_override = depthxr::FlipOverride::On;
         } else if (arg == "--no-flip-y") {
-            init_cfg.flip_y_override = 0;
+            init_cfg.flip_y_override = depthxr::FlipOverride::Off;
         } else if (arg == "--swap-eyes") {
             init_cfg.swap_eyes = true;
         } else if (arg == "--width" && i + 1 < argc) {
             cli_width_override = static_cast<float>(std::strtod(argv[++i], nullptr));
         } else if (arg == "--height-offset" && i + 1 < argc) {
-            init_cfg.height_offset_m = static_cast<float>(std::strtod(argv[++i], nullptr));
+            cli_height_offset_m = static_cast<float>(std::strtod(argv[++i], nullptr));
         } else if (arg == "--auto-exit") {
             auto_exit = true;
         } else if (arg == "--minimized") {
@@ -253,7 +242,6 @@ int main(int argc, char** argv) {
         return ok ? 0 : 1;
     }
 
-    // Single-instance guard so auto-launch and manual launches never fight over OpenXR
     HANDLE single_instance_mtx = CreateMutexW(nullptr, FALSE, L"Local\\DepthXR_Host_SingleInstance_v1");
     if (single_instance_mtx && GetLastError() == ERROR_ALREADY_EXISTS) {
         std::printf("[DepthXRHost] Another DepthXRHost instance is already running. Exiting cleanly.\n");
@@ -262,11 +250,8 @@ int main(int argc, char** argv) {
     }
     depthxr::UniqueHandle single_instance_guard(single_instance_mtx);
 
-    // Elevate host CPU scheduling priority so OpenXR xrWaitFrame/xrEndFrame never misses VR vsync
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
 
-    // Register global hotkey Ctrl+Alt+V so the user can jump straight back into DepthXR 3D view
-    // from PICO Connect Desktop without even focusing the game or console window!
     constexpr int kHotkeyReconnectId = 1;
     const bool global_hotkey_ok = (RegisterHotKey(nullptr, kHotkeyReconnectId, MOD_CONTROL | MOD_ALT, 'V') != FALSE);
 
@@ -310,21 +295,19 @@ int main(int argc, char** argv) {
     uint64_t last_seen_frame_idx = 0;
     auto start_tp = std::chrono::steady_clock::now();
     auto last_log_tp = start_tp;
-    auto last_retry_tp = start_tp - std::chrono::seconds(10);
+    std::optional<std::chrono::steady_clock::time_point> last_retry_tp;
     auto last_frame_tp = start_tp;
     auto last_standby_hb_tp = start_tp - std::chrono::seconds(1);
 
-    // Live interactive console overrides (instant next-frame adjustment without restarting)
     float live_width_delta_m = 0.0f;
     float live_height_delta_m = 0.0f;
-    int32_t live_flip_x = -1; // -1 = follow addon/CLI
-    int32_t live_flip_y = -1;
+    depthxr::FlipOverride live_flip_x = depthxr::FlipOverride::Auto;
+    depthxr::FlipOverride live_flip_y = depthxr::FlipOverride::Auto;
     bool live_swap_eyes_toggle = false;
 
     while (g_running.load(std::memory_order_acquire)) {
         bool local_reconnect_req = false;
 
-        // Poll global Return-to-3D hotkey (Ctrl+Alt+V)
         MSG wm{};
         while (PeekMessageW(&wm, nullptr, WM_HOTKEY, WM_HOTKEY, PM_REMOVE)) {
             if (wm.wParam == static_cast<WPARAM>(kHotkeyReconnectId)) {
@@ -332,7 +315,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Non-blocking console hotkeys when interactive
         while (_kbhit()) {
             const int ch = _getch();
             if (ch == '+' || ch == '=') {
@@ -360,20 +342,24 @@ int main(int argc, char** argv) {
             } else if (ch == 'c' || ch == 'C') {
                 local_reconnect_req = true;
             } else if (ch == 'x' || ch == 'X') {
-                if (live_flip_x < 0) {
-                    live_flip_x = (init_cfg.flip_x_override == 0) ? 1 : 0;
+                if (live_flip_x == depthxr::FlipOverride::Auto) {
+                    live_flip_x = (init_cfg.flip_x_override == depthxr::FlipOverride::Off)
+                        ? depthxr::FlipOverride::On : depthxr::FlipOverride::Off;
                 } else {
-                    live_flip_x = (live_flip_x == 1) ? 0 : 1;
+                    live_flip_x = (live_flip_x == depthxr::FlipOverride::On)
+                        ? depthxr::FlipOverride::Off : depthxr::FlipOverride::On;
                 }
-                std::printf("[DepthXRHost] Live FlipX -> %s\n", live_flip_x ? "ON" : "OFF");
+                std::printf("[DepthXRHost] Live FlipX -> %s\n", live_flip_x == depthxr::FlipOverride::On ? "ON" : "OFF");
                 std::fflush(stdout);
             } else if (ch == 'y' || ch == 'Y') {
-                if (live_flip_y < 0) {
-                    live_flip_y = (init_cfg.flip_y_override == 0) ? 1 : 0;
+                if (live_flip_y == depthxr::FlipOverride::Auto) {
+                    live_flip_y = (init_cfg.flip_y_override == depthxr::FlipOverride::Off)
+                        ? depthxr::FlipOverride::On : depthxr::FlipOverride::Off;
                 } else {
-                    live_flip_y = (live_flip_y == 1) ? 0 : 1;
+                    live_flip_y = (live_flip_y == depthxr::FlipOverride::On)
+                        ? depthxr::FlipOverride::Off : depthxr::FlipOverride::On;
                 }
-                std::printf("[DepthXRHost] Live FlipY -> %s\n", live_flip_y ? "ON" : "OFF");
+                std::printf("[DepthXRHost] Live FlipY -> %s\n", live_flip_y == depthxr::FlipOverride::On ? "ON" : "OFF");
                 std::fflush(stdout);
             } else if (ch == 'e' || ch == 'E') {
                 live_swap_eyes_toggle = !live_swap_eyes_toggle;
@@ -410,7 +396,7 @@ int main(int argc, char** argv) {
                 backend_initialized = false;
                 logged_live_banner = false;
             }
-            last_retry_tp = now_tp - std::chrono::seconds(10); // reconnect immediately without waiting 1.5s
+            last_retry_tp.reset();
             consecutive_init_failures = 0;
         }
         const bool producer_alive = has_frame || consumer.is_producer_alive();
@@ -420,7 +406,6 @@ int main(int argc, char** argv) {
             logged_standby = false;
         }
 
-        // On-demand OpenXR session lifecycle: never hijack headset with a black screen when no game is active!
         if (!has_frame && !eager_session) {
             if (backend_initialized) {
                 const double idle_sec = std::chrono::duration<double>(now_tp - last_frame_tp).count();
@@ -477,10 +462,10 @@ int main(int argc, char** argv) {
         }
 
         if (!backend_initialized) {
-            // Initialize backend once we have a D3D11 device on the exact GPU LUID of the game!
             if (has_frame || (eager_session && consumer.ensure_default_device())) {
-                const double since_retry = std::chrono::duration<double>(now_tp - last_retry_tp).count();
-                if (since_retry >= 1.5) {
+                const bool retry_ready = !last_retry_tp.has_value() ||
+                    std::chrono::duration<double>(now_tp - *last_retry_tp).count() >= 1.5;
+                if (retry_ready) {
                     last_retry_tp = now_tp;
                     if (consecutive_init_failures == 0) {
                         std::printf("[DepthXRHost] Detected game %s (%ux%u) -> connecting to %s...\n",
@@ -535,9 +520,9 @@ int main(int argc, char** argv) {
                     submit_input.screen.width_m = cli_width_override;
                 }
                 submit_input.screen.width_m = std::clamp(submit_input.screen.width_m + live_width_delta_m, 0.8f, 6.0f);
-                submit_input.screen.height_offset_m = std::clamp(submit_input.screen.height_offset_m + live_height_delta_m, -1.5f, 1.5f);
-                if (live_flip_x >= 0) submit_input.screen.flip_x_override = live_flip_x;
-                if (live_flip_y >= 0) submit_input.screen.flip_y_override = live_flip_y;
+                submit_input.screen.height_offset_m = std::clamp(submit_input.screen.height_offset_m + cli_height_offset_m + live_height_delta_m, -1.5f, 1.5f);
+                if (live_flip_x != depthxr::FlipOverride::Auto) submit_input.screen.flip_x_override = live_flip_x;
+                if (live_flip_y != depthxr::FlipOverride::Auto) submit_input.screen.flip_y_override = live_flip_y;
                 if (live_swap_eyes_toggle) submit_input.screen.swap_eyes = !submit_input.screen.swap_eyes;
             }
             depthxr::HeadsetTelemetry telemetry{};

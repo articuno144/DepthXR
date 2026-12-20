@@ -54,8 +54,8 @@ bool ProfileStore::load(const std::string& path, StereoSettings& s) {
         s.screen_height_offset_m  = j.value("screen_height_offset_m", s.screen_height_offset_m);
         s.screen_curve_radius_m   = j.value("screen_curve_radius_m", s.screen_curve_radius_m);
         s.use_curved_screen       = j.value("use_curved_screen", s.use_curved_screen);
-        s.xr_flip_x               = j.value("xr_flip_x", s.xr_flip_x);
-        s.xr_flip_y               = j.value("xr_flip_y", s.xr_flip_y);
+        s.xr_flip_x               = to_flip_override(j.value("xr_flip_x", static_cast<int32_t>(s.xr_flip_x)));
+        s.xr_flip_y               = to_flip_override(j.value("xr_flip_y", static_cast<int32_t>(s.xr_flip_y)));
         s.xr_swap_eyes            = j.value("xr_swap_eyes", s.xr_swap_eyes);
         s.auto_launch_host        = j.value("auto_launch_host", s.auto_launch_host);
         s.host_exe_path           = j.value("host_exe_path", s.host_exe_path);
@@ -98,8 +98,8 @@ bool ProfileStore::save(const std::string& path, const StereoSettings& s) {
             {"screen_height_offset_m", s.screen_height_offset_m},
             {"screen_curve_radius_m", s.screen_curve_radius_m},
             {"use_curved_screen", s.use_curved_screen},
-            {"xr_flip_x", s.xr_flip_x},
-            {"xr_flip_y", s.xr_flip_y},
+            {"xr_flip_x", static_cast<int32_t>(s.xr_flip_x)},
+            {"xr_flip_y", static_cast<int32_t>(s.xr_flip_y)},
             {"xr_swap_eyes", s.xr_swap_eyes},
             {"auto_launch_host", s.auto_launch_host},
             {"host_exe_path", s.host_exe_path},

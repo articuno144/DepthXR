@@ -234,7 +234,6 @@ bool IpcConsumer::poll_frame(
         return false;
     }
 
-    // Ensure our D3D11 consumer device lives on the exact same GPU LUID as the game!
     if (!device_ || !has_device_luid_ ||
         current_luid_low_ != a.adapter_luid_low ||
         current_luid_high_ != a.adapter_luid_high)
@@ -295,8 +294,8 @@ bool IpcConsumer::poll_frame(
     out_frame.screen.height_offset_m = std::clamp(a.screen_height_offset_m, -1.5f, 1.5f);
     out_frame.screen.curve_radius_m = a.screen_curve_radius_m > 0.5f ? a.screen_curve_radius_m : 3.2f;
     out_frame.screen.use_curved_screen = (a.use_curved_screen != 0);
-    out_frame.screen.flip_x_override = a.xr_flip_x;
-    out_frame.screen.flip_y_override = a.xr_flip_y;
+    out_frame.screen.flip_x_override = to_flip_override(a.xr_flip_x);
+    out_frame.screen.flip_y_override = to_flip_override(a.xr_flip_y);
     out_frame.screen.swap_eyes = (a.xr_swap_eyes != 0);
 
     out_info.active = true;
@@ -337,4 +336,4 @@ void IpcConsumer::publish_host_telemetry(
     h.host_heartbeat_ms.store(now_ms(), std::memory_order_release);
 }
 
-} // namespace depthxr
+}

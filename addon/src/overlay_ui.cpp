@@ -133,13 +133,13 @@ void draw_depthxr_overlay(AddonUiState& state) {
         }
         ImGui::Separator();
         const char* flip_items[] = { "Auto (Runtime Default)", "Force Off", "Force On" };
-        int fx_idx = std::clamp(s.xr_flip_x + 1, 0, 2);
+        int fx_idx = std::clamp(static_cast<int>(s.xr_flip_x) + 1, 0, 2);
         if (ImGui::Combo("Horizontal Flip (Mirror Fix)", &fx_idx, flip_items, 3)) {
-            s.xr_flip_x = fx_idx - 1;
+            s.xr_flip_x = to_flip_override(fx_idx - 1);
         }
-        int fy_idx = std::clamp(s.xr_flip_y + 1, 0, 2);
+        int fy_idx = std::clamp(static_cast<int>(s.xr_flip_y) + 1, 0, 2);
         if (ImGui::Combo("Vertical Flip (Upside-Down Fix)", &fy_idx, flip_items, 3)) {
-            s.xr_flip_y = fy_idx - 1;
+            s.xr_flip_y = to_flip_override(fy_idx - 1);
         }
         ImGui::Checkbox("Swap Left / Right Eyes", &s.xr_swap_eyes);
         ImGui::Checkbox("Auto-Launch DepthXRHost When Game Starts (Zero-Click)", &s.auto_launch_host);

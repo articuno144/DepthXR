@@ -11,8 +11,6 @@
 
 namespace depthxr {
 
-// Diagnostic/Fallback sink that verifies zero-copy GPU textures from the add-on
-// without requiring an active HMD runtime, and optionally dumps Left/Right + Full-SBS PNGs.
 class DesktopPreviewBackend final : public IHeadsetBackend {
 public:
     DesktopPreviewBackend();
@@ -57,4 +55,4 @@ private:
     std::chrono::steady_clock::time_point last_tp_ = std::chrono::steady_clock::now();
 };
 
-} // namespace depthxr
+}

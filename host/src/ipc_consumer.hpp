@@ -34,8 +34,6 @@ public:
     bool initialize();
     void shutdown();
 
-    // Ensures our D3D11.4 consumer device matches the producer's GPU adapter LUID
-    // and opens zero-copy shared textures + shared GPU fence whenever generation changes.
     bool poll_frame(
         StereoFrameInput& out_frame,
         ConsumedGameInfo& out_info,
@@ -81,4 +79,4 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Fence> shared_fence_;
 };
 
-} // namespace depthxr
+}

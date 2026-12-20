@@ -110,7 +110,9 @@ bool DesktopPreviewBackend::submit_stereo_frame(
     const float dt = std::chrono::duration<float, std::milli>(now - last_tp_).count();
     last_tp_ = now;
 
-    if (!cfg_.dump_dir.empty() && (submitted_count_ == 1 || submitted_count_ % 30 == 0)) {
+    if (!cfg_.dump_dir.empty() &&
+        frame.left_texture && frame.right_texture && frame.width > 0 && frame.height > 0 &&
+        (submitted_count_ == 1 || submitted_count_ % 30 == 0)) {
         dump_png_pair(frame, submitted_count_);
     }
 
@@ -132,4 +134,4 @@ void DesktopPreviewBackend::shutdown() {
     context_ = nullptr;
 }
 
-} // namespace depthxr
+}

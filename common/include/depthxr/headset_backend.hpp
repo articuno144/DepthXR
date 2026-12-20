@@ -1,6 +1,7 @@
 #pragma once
 
 #include "headset_profile.hpp"
+#include "stereo_params.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -21,8 +22,8 @@ struct VirtualScreenConfig {
     float height_offset_m = 0.0f;
     float curve_radius_m = 3.2f;
     bool use_curved_screen = false;
-    int32_t flip_x_override = -1; // -1 = use host default/auto, 0 = off, 1 = force on
-    int32_t flip_y_override = -1; // -1 = use host default/auto, 0 = off, 1 = force on
+    FlipOverride flip_x_override = FlipOverride::Auto;
+    FlipOverride flip_y_override = FlipOverride::Auto;
     bool swap_eyes = false;
 };
 
@@ -51,55 +52,39 @@ struct HeadsetTelemetry {
 struct BackendInitConfig {
     std::string application_name = "DepthXR";
     std::string custom_profile_json_path;
-    bool prefer_curved_cylinder = false;  // Flat floating Quad default; opt in via --curved-screen
-    bool prefer_overlay_window = true;    // Use XR_EXTX_overlay floating window when runtime supports it
-    bool prefer_passthrough_blend = true; // Prefer ALPHA_BLEND when runtime supports MR passthrough
+    bool prefer_curved_cylinder = false;
+    bool prefer_overlay_window = true;
+    bool prefer_passthrough_blend = true;
     bool enable_srgb_swapchain = true;
     bool enable_pose_feedback = true;
-    int32_t flip_x_override = -1; // -1 = auto, 0 = off, 1 = force horizontal flip
-    int32_t flip_y_override = -1; // -1 = auto (fixes SteamVR/PICO D3D11 V-flip), 0 = off, 1 = force flip
+    FlipOverride flip_x_override = FlipOverride::Auto;
+    FlipOverride flip_y_override = FlipOverride::Auto;
     bool swap_eyes = false;
-    float width_scale_offset_m = 0.0f;    // Live host console size adjustment (+ / -)
-    float height_offset_m = 0.0f;         // Live host console height adjustment (W / S)
-    std::string dump_dir; // Optional diagnostic frame capture directory
+    std::string dump_dir;
 };
 
-// Extensible VR/XR Headset Backend interface.
-// Implement this interface to add support for additional headsets or transport protocols
-// (e.g., Apple Vision Pro / ALVR, Meta Quest Link, Bigscreen Beyond, Play For Dream, etc.).
-// DepthXR ships with PicoSpaceProOpenXRBackend ("pico_space_pro") as its primary headset backend.
 class IHeadsetBackend {
 public:
     virtual ~IHeadsetBackend() = default;
 
-    // Unique machine identifier (e.g., "pico_space_pro")
     virtual std::string id() const = 0;
-
-    // Human-readable name shown in CLI and in-game ReShade overlay
     virtual std::string display_name() const = 0;
-
-    // Static hardware capabilities and cinema defaults for this headset
     virtual const HeadsetProfile& profile() const = 0;
 
-    // Non-destructive check whether the runtime/transport required by this backend is available
+    // Must remain non-destructive; invoked by --list-backends and --probe.
     virtual bool probe_runtime(std::string& out_details) const = 0;
 
-    // Initialize XR session and graphics binding using the host's D3D11 device
     virtual bool initialize(
         ID3D11Device* d3d11_device,
         ID3D11DeviceContext* d3d11_context,
         const BackendInitConfig& cfg,
         std::string& out_error) = 0;
 
-    // Submit a synchronized left/right stereo texture pair to the headset compositor
     virtual bool submit_stereo_frame(
         const StereoFrameInput& frame,
         HeadsetTelemetry& out_telemetry) = 0;
 
-    // Recenter virtual screen pose in front of current head pose
     virtual void recenter() = 0;
-
-    // Cleanly release XR swapchains, session, and instance
     virtual void shutdown() = 0;
 };
 
@@ -139,8 +124,8 @@ private:
     std::map<std::string, BackendFactoryFn> factories_;
 };
 
-// Optional external C-ABI plugin contract for out-of-tree headset backend DLLs
+// External C-ABI plugin contract for out-of-tree headset backend DLLs.
 constexpr uint32_t kHeadsetPluginApiVersion = 1u;
 using RegisterExternalBackendsFn = void(*)(HeadsetBackendRegistry* registry, uint32_t api_version);
 
-} // namespace depthxr
+}
