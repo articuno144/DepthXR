@@ -215,7 +215,7 @@ public:
         }
 
         if (bb_desc.SampleDesc.Count > 1) {
-            ctx->ResolveSubresource(color_copy_.Get(), 0, backbuffer, 0, to_color_srv_dxgi(bb_desc.Format));
+            ctx->ResolveSubresource(color_copy_.Get(), 0, backbuffer, 0, bb_desc.Format);
         } else {
             ctx->CopyResource(color_copy_.Get(), backbuffer);
         }
@@ -420,6 +420,9 @@ public:
     }
 
 private:
+    // Used when the back buffer cannot take a plain copy of the RGBA8 preview texture (BGRA, 10-bit,
+    // multisampled). ReShade puts the game's pipeline state back before it raises reshade_present,
+    // so everything that shapes a draw is set explicitly here and restored afterwards.
     void blit_preview_to_backbuffer(
         ID3D11DeviceContext* ctx,
         ID3D11Texture2D* backbuffer,
@@ -436,54 +439,79 @@ private:
 
         ComPtr<ID3D11VertexShader> old_vs;
         ComPtr<ID3D11PixelShader> old_ps;
+        ComPtr<ID3D11GeometryShader> old_gs;
+        ComPtr<ID3D11HullShader> old_hs;
+        ComPtr<ID3D11DomainShader> old_ds;
         ComPtr<ID3D11InputLayout> old_il;
-        D3D11_PRIMITIVE_TOPOLOGY old_topo = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-        ID3D11RenderTargetView* old_rtvs[1] = {};
-        ID3D11DepthStencilView* old_dsv = nullptr;
-        ID3D11ShaderResourceView* old_ps_srv[1] = {};
-        ID3D11SamplerState* old_ps_samp[1] = {};
-        D3D11_VIEWPORT old_vp{};
-        UINT num_vp = 1;
+        D3D11_PRIMITIVE_TOPOLOGY old_topo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+        ComPtr<ID3D11RenderTargetView> old_rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+        ComPtr<ID3D11DepthStencilView> old_dsv;
+        ComPtr<ID3D11BlendState> old_blend;
+        FLOAT old_blend_factor[4] = {};
+        UINT old_sample_mask = 0;
+        ComPtr<ID3D11DepthStencilState> old_depth_state;
+        UINT old_stencil_ref = 0;
+        ComPtr<ID3D11RasterizerState> old_raster;
+        ComPtr<ID3D11ShaderResourceView> old_ps_srv;
+        ComPtr<ID3D11SamplerState> old_ps_samp;
+        D3D11_VIEWPORT old_vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+        UINT num_vps = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
 
         ctx->VSGetShader(&old_vs, nullptr, nullptr);
         ctx->PSGetShader(&old_ps, nullptr, nullptr);
+        ctx->GSGetShader(&old_gs, nullptr, nullptr);
+        ctx->HSGetShader(&old_hs, nullptr, nullptr);
+        ctx->DSGetShader(&old_ds, nullptr, nullptr);
         ctx->IAGetInputLayout(&old_il);
         ctx->IAGetPrimitiveTopology(&old_topo);
-        ctx->OMGetRenderTargets(1, old_rtvs, &old_dsv);
-        ctx->PSGetShaderResources(0, 1, old_ps_srv);
-        ctx->PSGetSamplers(0, 1, old_ps_samp);
-        ctx->RSGetViewports(&num_vp, &old_vp);
+        ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, old_rtvs[0].GetAddressOf(), &old_dsv);
+        ctx->OMGetBlendState(&old_blend, old_blend_factor, &old_sample_mask);
+        ctx->OMGetDepthStencilState(&old_depth_state, &old_stencil_ref);
+        ctx->RSGetState(&old_raster);
+        ctx->PSGetShaderResources(0, 1, &old_ps_srv);
+        ctx->PSGetSamplers(0, 1, &old_ps_samp);
+        ctx->RSGetViewports(&num_vps, old_vps);
 
         D3D11_VIEWPORT vp{};
         vp.Width = static_cast<float>(bb_desc.Width);
         vp.Height = static_cast<float>(bb_desc.Height);
         vp.MaxDepth = 1.0f;
 
+        // Null selects the default state objects: no blending, back-face culling with scissor off,
+        // which the clockwise full-screen triangle passes. No depth buffer is bound.
         ID3D11RenderTargetView* rtvs[1] = { rtv.Get() };
         ID3D11ShaderResourceView* srvs[1] = { preview_srv_.Get() };
         ID3D11SamplerState* samps[1] = { linear_sampler_.Get() };
         ctx->OMSetRenderTargets(1, rtvs, nullptr);
+        ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+        ctx->OMSetDepthStencilState(nullptr, 0);
+        ctx->RSSetState(nullptr);
         ctx->RSSetViewports(1, &vp);
         ctx->IASetInputLayout(nullptr);
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx->VSSetShader(vs_blit_.Get(), nullptr, 0);
         ctx->PSSetShader(ps_blit_.Get(), nullptr, 0);
+        ctx->GSSetShader(nullptr, nullptr, 0);
+        ctx->HSSetShader(nullptr, nullptr, 0);
+        ctx->DSSetShader(nullptr, nullptr, 0);
         ctx->PSSetShaderResources(0, 1, srvs);
         ctx->PSSetSamplers(0, 1, samps);
         ctx->Draw(3, 0);
 
-        ctx->OMSetRenderTargets(1, old_rtvs, old_dsv);
-        ctx->RSSetViewports(num_vp, &old_vp);
+        ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, old_rtvs[0].GetAddressOf(), old_dsv.Get());
+        ctx->OMSetBlendState(old_blend.Get(), old_blend_factor, old_sample_mask);
+        ctx->OMSetDepthStencilState(old_depth_state.Get(), old_stencil_ref);
+        ctx->RSSetState(old_raster.Get());
+        ctx->RSSetViewports(num_vps, old_vps);
         ctx->IASetInputLayout(old_il.Get());
         ctx->IASetPrimitiveTopology(old_topo);
         ctx->VSSetShader(old_vs.Get(), nullptr, 0);
         ctx->PSSetShader(old_ps.Get(), nullptr, 0);
-        ctx->PSSetShaderResources(0, 1, old_ps_srv);
-        ctx->PSSetSamplers(0, 1, old_ps_samp);
-        if (old_rtvs[0]) old_rtvs[0]->Release();
-        if (old_dsv) old_dsv->Release();
-        if (old_ps_srv[0]) old_ps_srv[0]->Release();
-        if (old_ps_samp[0]) old_ps_samp[0]->Release();
+        ctx->GSSetShader(old_gs.Get(), nullptr, 0);
+        ctx->HSSetShader(old_hs.Get(), nullptr, 0);
+        ctx->DSSetShader(old_ds.Get(), nullptr, 0);
+        ctx->PSSetShaderResources(0, 1, old_ps_srv.GetAddressOf());
+        ctx->PSSetSamplers(0, 1, old_ps_samp.GetAddressOf());
     }
 
     bool ensure_color_and_output_resources(
@@ -502,7 +530,7 @@ private:
         cdesc.Height = color_h;
         cdesc.MipLevels = 1;
         cdesc.ArraySize = 1;
-        cdesc.Format = color_fmt;
+        cdesc.Format = to_color_copy_dxgi(color_fmt);
         cdesc.SampleDesc.Count = 1;
         cdesc.Usage = D3D11_USAGE_DEFAULT;
         cdesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
