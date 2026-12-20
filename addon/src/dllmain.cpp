@@ -61,7 +61,10 @@ struct AddonGlobalState {
     std::chrono::steady_clock::time_point toast_expire_tp{};
 };
 
-AddonGlobalState g_state;
+// Never destroyed when the process exits. A static object's destructor would run under the loader
+// lock during termination and release the engine's GPU objects after the game's graphics DLLs may
+// already be gone. The state is deleted only when ReShade unloads the add-on while the game runs.
+AddonGlobalState& g_state = *new AddonGlobalState();
 
 void set_toast(const std::string& msg, float seconds = 3.5f) {
     g_state.toast_message = msg;
@@ -717,10 +720,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpvReserved) {
             break;
 
         case DLL_PROCESS_DETACH:
-            // Only perform full COM/mutex teardown on explicit FreeLibrary (lpvReserved == nullptr).
-            // During process termination (lpvReserved != nullptr), other threads and GPU DLLs may
-            // already be torn down by the OS loader, so locking mutexes or releasing COM interfaces
-            // inside DllMain can deadlock or trigger ucrtbase abort (0xc0000409).
+            // lpvReserved is null only for an explicit FreeLibrary. When the process terminates,
+            // other threads and the GPU DLLs may already be gone, so taking locks or releasing COM
+            // objects here can deadlock or abort (0xc0000409).
             if (lpvReserved == nullptr) {
                 reshade::unregister_overlay("DepthXR", on_draw_overlay);
                 reshade::unregister_event<reshade::addon_event::reshade_overlay>(on_reshade_hud_overlay);
@@ -750,6 +752,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpvReserved) {
                     g_state.ipc.close();
                 }
                 reshade::unregister_addon(hModule);
+                delete &g_state;
             } else {
                 release_producer_slot();
             }
