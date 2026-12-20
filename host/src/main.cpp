@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <conio.h>
 #include <csignal>
 #include <cstdio>
@@ -19,6 +20,12 @@
 #include <vector>
 
 namespace {
+
+constexpr int kExitOk = 0;
+constexpr int kExitProbeNotReady = 1;
+constexpr int kExitUsage = 2;
+constexpr int kExitIpcFailed = 3;
+constexpr int kExitTimeout = 4;
 
 std::atomic<bool> g_running{ true };
 
@@ -110,8 +117,9 @@ void print_usage() {
         "  --profile <json>         Optional custom HeadsetProfile JSON file\n"
         "  --plugin <dll>           Load an external third-party IHeadsetBackend DLL\n"
         "  --flat-screen            Use flat OpenXR Quad Layer (default; safest on SteamVR & PICO)\n"
-        "  --curved-screen          Enable curved OpenXR Cylinder Layer (XR_KHR_composition_layer_cylinder)\n"
+        "  --curved-screen          Always use the curved OpenXR Cylinder Layer when the runtime has it\n"
         "  --floating-window        Floating spatial 3D window mode (default: flat Quad + overlay/passthrough probe)\n"
+        "  --overlay                Alias for --floating-window\n"
         "  --flip-x                 Force horizontal flip (mirror fix) on OpenXR swapchain copy\n"
         "  --no-flip-x              Disable horizontal flip\n"
         "  --flip-y                 Force vertical flip on OpenXR swapchain copy\n"
@@ -123,12 +131,22 @@ void print_usage() {
         "  --minimized              Start console window minimized without stealing focus from the game\n"
         "  --eager-session          Acquire OpenXR immediately on startup instead of on-demand when a game starts\n"
         "  --no-pose-feedback       Disable head micro-parallax pose feedback to the game add-on\n"
+        "  --no-register            Do not record this exe in HKCU\\Software\\DepthXR\\HostPath (for tests)\n"
         "  --dump-dir <dir>         Optional directory for diagnostic frame dumps\n"
-        "  --exit-after-frames <N>        Submit N frames and exit cleanly (for automated E2E tests)\n"
-        "  --exit-after-depth-frames <N>  Submit N frames with active 3D depth buffer and exit cleanly\n"
-        "  --timeout-sec <S>              Exit after S seconds if waiting for frames (default: 0 = unlimited)\n"
+        "  --exit-after-frames <N>        Submit N frames to the runtime and exit cleanly (no game needed)\n"
+        "  --exit-after-depth-frames <N>  Submit N game frames with an active 3D depth buffer and exit cleanly\n"
+        "  --timeout-sec <S>              Exit with code 4 after S seconds, whatever the host is doing (0 = never)\n"
         "  --help                   Show this help message\n"
+        "\n"
+        "Exit codes: 0 success, 1 --probe found no runtime, 2 bad command line,\n"
+        "            3 shared memory IPC unavailable, 4 --timeout-sec elapsed.\n"
     );
+}
+
+void report_bad_argument(const std::string& arg, const char* why) {
+    std::fprintf(stderr, "[DepthXRHost] %s: %s\n", why, arg.c_str());
+    std::fflush(stderr);
+    print_usage();
 }
 
 }
@@ -138,7 +156,6 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, signal_handler);
 
     disable_console_quick_edit();
-    register_host_exe_path_in_registry();
     auto_configure_pico_openxr_runtime();
     register_builtin_backends();
 
@@ -148,6 +165,7 @@ int main(int argc, char** argv) {
     bool auto_exit = false;
     bool start_minimized = false;
     bool eager_session = false;
+    bool no_register = false;
     depthxr::BackendInitConfig init_cfg;
     uint64_t exit_after_frames = 0;
     uint64_t exit_after_depth_frames = 0;
@@ -156,26 +174,60 @@ int main(int argc, char** argv) {
     float cli_height_offset_m = 0.0f;
 
     for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
+        const std::string arg = argv[i];
+        const char* value = nullptr;
+
+        auto take_value = [&]() {
+            if (i + 1 >= argc) {
+                report_bad_argument(arg, "Missing value for option");
+                return false;
+            }
+            value = argv[++i];
+            return true;
+        };
+        auto take_meters = [&](float lo, float hi, float& out) {
+            if (!take_value()) return false;
+            char* end = nullptr;
+            const double v = std::strtod(value, &end);
+            if (end == value || *end != '\0' || !std::isfinite(v) || v < lo || v > hi) {
+                report_bad_argument(arg + " " + value, "Invalid value for option");
+                return false;
+            }
+            out = static_cast<float>(v);
+            return true;
+        };
+        auto take_count = [&](uint64_t& out) {
+            if (!take_value()) return false;
+            const std::string digits = value;
+            if (digits.empty() || digits.find_first_not_of("0123456789") != std::string::npos) {
+                report_bad_argument(arg + " " + value, "Invalid value for option");
+                return false;
+            }
+            out = std::strtoull(digits.c_str(), nullptr, 10);
+            return true;
+        };
+
         if (arg == "--help" || arg == "-h") {
             print_usage();
-            return 0;
+            return kExitOk;
         } else if (arg == "--list-backends") {
             list_backends = true;
         } else if (arg == "--probe") {
             probe_only = true;
-        } else if (arg == "--backend" && i + 1 < argc) {
-            backend_id = argv[++i];
-        } else if (arg == "--profile" && i + 1 < argc) {
-            init_cfg.custom_profile_json_path = argv[++i];
-        } else if (arg == "--plugin" && i + 1 < argc) {
-            load_external_plugin(argv[++i]);
+        } else if (arg == "--backend") {
+            if (!take_value()) return kExitUsage;
+            backend_id = value;
+        } else if (arg == "--profile") {
+            if (!take_value()) return kExitUsage;
+            init_cfg.custom_profile_json_path = value;
+        } else if (arg == "--plugin") {
+            if (!take_value()) return kExitUsage;
+            load_external_plugin(value);
         } else if (arg == "--flat-screen") {
             init_cfg.prefer_curved_cylinder = false;
         } else if (arg == "--curved-screen") {
             init_cfg.prefer_curved_cylinder = true;
         } else if (arg == "--floating-window" || arg == "--overlay") {
-            init_cfg.prefer_curved_cylinder = false;
             init_cfg.prefer_overlay_window = true;
             init_cfg.prefer_passthrough_blend = true;
         } else if (arg == "--flip-x") {
@@ -188,10 +240,10 @@ int main(int argc, char** argv) {
             init_cfg.flip_y_override = depthxr::FlipOverride::Off;
         } else if (arg == "--swap-eyes") {
             init_cfg.swap_eyes = true;
-        } else if (arg == "--width" && i + 1 < argc) {
-            cli_width_override = static_cast<float>(std::strtod(argv[++i], nullptr));
-        } else if (arg == "--height-offset" && i + 1 < argc) {
-            cli_height_offset_m = static_cast<float>(std::strtod(argv[++i], nullptr));
+        } else if (arg == "--width") {
+            if (!take_meters(0.8f, 6.0f, cli_width_override)) return kExitUsage;
+        } else if (arg == "--height-offset") {
+            if (!take_meters(-1.5f, 1.5f, cli_height_offset_m)) return kExitUsage;
         } else if (arg == "--auto-exit") {
             auto_exit = true;
         } else if (arg == "--minimized") {
@@ -200,14 +252,22 @@ int main(int argc, char** argv) {
             eager_session = true;
         } else if (arg == "--no-pose-feedback") {
             init_cfg.enable_pose_feedback = false;
-        } else if (arg == "--dump-dir" && i + 1 < argc) {
-            init_cfg.dump_dir = argv[++i];
-        } else if (arg == "--exit-after-frames" && i + 1 < argc) {
-            exit_after_frames = std::strtoull(argv[++i], nullptr, 10);
-        } else if (arg == "--exit-after-depth-frames" && i + 1 < argc) {
-            exit_after_depth_frames = std::strtoull(argv[++i], nullptr, 10);
-        } else if (arg == "--timeout-sec" && i + 1 < argc) {
-            timeout_sec = std::strtod(argv[++i], nullptr);
+        } else if (arg == "--no-register") {
+            no_register = true;
+        } else if (arg == "--dump-dir") {
+            if (!take_value()) return kExitUsage;
+            init_cfg.dump_dir = value;
+        } else if (arg == "--exit-after-frames") {
+            if (!take_count(exit_after_frames)) return kExitUsage;
+        } else if (arg == "--exit-after-depth-frames") {
+            if (!take_count(exit_after_depth_frames)) return kExitUsage;
+        } else if (arg == "--timeout-sec") {
+            float secs = 0.0f;
+            if (!take_meters(0.0f, 86400.0f, secs)) return kExitUsage;
+            timeout_sec = secs;
+        } else {
+            report_bad_argument(arg, "Unknown option");
+            return kExitUsage;
         }
     }
 
@@ -225,30 +285,35 @@ int main(int argc, char** argv) {
                 ok ? "READY" : "NOT READY",
                 probe.c_str());
         }
-        return 0;
+        return kExitOk;
     }
 
     auto backend = reg.create(backend_id);
     if (!backend) {
         std::fprintf(stderr, "[DepthXRHost] Unknown backend '%s'. Run --list-backends to see available IDs.\n",
             backend_id.c_str());
-        return 2;
+        return kExitUsage;
     }
 
     if (probe_only) {
         std::string details;
         const bool ok = backend->probe_runtime(details);
         std::printf("[%s] %s: %s\n", backend->display_name().c_str(), ok ? "READY" : "NOT READY", details.c_str());
-        return ok ? 0 : 1;
+        return ok ? kExitOk : kExitProbeNotReady;
     }
 
     HANDLE single_instance_mtx = CreateMutexW(nullptr, FALSE, depthxr::kHostSingleInstanceMutexName);
     if (single_instance_mtx && GetLastError() == ERROR_ALREADY_EXISTS) {
         std::printf("[DepthXRHost] Another DepthXRHost instance is already running. Exiting cleanly.\n");
         CloseHandle(single_instance_mtx);
-        return 0;
+        return kExitOk;
     }
     depthxr::UniqueHandle single_instance_guard(single_instance_mtx);
+
+    // Only the instance that owns the headset may point the add-on's auto-launch at itself.
+    if (!no_register) {
+        register_host_exe_path_in_registry();
+    }
 
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
 
@@ -282,14 +347,16 @@ int main(int argc, char** argv) {
     depthxr::IpcConsumer consumer;
     if (!consumer.initialize()) {
         std::fprintf(stderr, "[DepthXRHost] Failed to initialize Shared Memory IPC.\n");
-        return 3;
+        return kExitIpcFailed;
     }
 
+    int exit_code = kExitOk;
     bool backend_initialized = false;
     bool ever_saw_game = false;
     bool logged_live_banner = false;
     bool logged_standby = false;
     int consecutive_init_failures = 0;
+    uint64_t submitted_xr_frames = 0;
     uint64_t submitted_frames = 0;
     uint64_t submitted_depth_frames = 0;
     uint64_t last_seen_frame_idx = 0;
@@ -373,6 +440,7 @@ int main(int argc, char** argv) {
             if (elapsed >= timeout_sec) {
                 std::printf("[DepthXRHost] Timeout %.1fs reached (submitted %llu frames).\n",
                     timeout_sec, static_cast<unsigned long long>(submitted_frames));
+                exit_code = kExitTimeout;
                 break;
             }
         }
@@ -420,11 +488,6 @@ int main(int argc, char** argv) {
                     std::printf("[DepthXRHost] %s -> released VR headset (back to PICO desktop/passthrough).\n",
                         producer_alive ? "Stereo paused" : "Game closed");
                     std::fflush(stdout);
-                    if (auto_exit && !producer_alive) {
-                        std::printf("[DepthXRHost] Auto-exiting cleanly.\n");
-                        std::fflush(stdout);
-                        break;
-                    }
                 }
             }
 
@@ -441,17 +504,22 @@ int main(int argc, char** argv) {
                     std::printf("[DepthXRHost] Standby (headset free, no black screen). Waiting for a DepthXR game...\n");
                     std::fflush(stdout);
                 }
-                if (auto_exit) {
-                    const double since_start = std::chrono::duration<double>(now_tp - start_tp).count();
-                    if ((ever_saw_game && !producer_alive) || (!ever_saw_game && !producer_alive && since_start >= 25.0)) {
-                        std::printf("[DepthXRHost] Auto-exit: game ended.\n");
-                        std::fflush(stdout);
-                        break;
-                    }
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(16));
-                continue;
             }
+        }
+
+        // Auto-exit also applies with --eager-session, where the backend stays initialized.
+        if (auto_exit && !has_frame && !producer_alive) {
+            const double since_start = std::chrono::duration<double>(now_tp - start_tp).count();
+            if (ever_saw_game || since_start >= 25.0) {
+                std::printf("[DepthXRHost] Auto-exit: game ended.\n");
+                std::fflush(stdout);
+                break;
+            }
+        }
+
+        if (!has_frame && !eager_session && !backend_initialized) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            continue;
         }
 
         if (device_changed && backend_initialized) {
@@ -527,6 +595,9 @@ int main(int argc, char** argv) {
             }
             depthxr::HeadsetTelemetry telemetry{};
             if (backend->submit_stereo_frame(submit_input, telemetry)) {
+                if (telemetry.session_active) {
+                    submitted_xr_frames += 1;
+                }
                 if (is_new_game_frame && telemetry.session_active) {
                     last_seen_frame_idx = frame.frame_index;
                     submitted_frames += 1;
@@ -559,9 +630,10 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                 }
 
-                if ((exit_after_frames > 0 && submitted_frames >= exit_after_frames) ||
+                if ((exit_after_frames > 0 && submitted_xr_frames >= exit_after_frames) ||
                     (exit_after_depth_frames > 0 && submitted_depth_frames >= exit_after_depth_frames)) {
-                    std::printf("[DepthXRHost] Reached target frames (total=%llu, depth=%llu). Exiting cleanly.\n",
+                    std::printf("[DepthXRHost] Reached target frames (xr=%llu, game=%llu, depth=%llu). Exiting cleanly.\n",
+                        static_cast<unsigned long long>(submitted_xr_frames),
                         static_cast<unsigned long long>(submitted_frames),
                         static_cast<unsigned long long>(submitted_depth_frames));
                     break;
@@ -588,5 +660,5 @@ int main(int argc, char** argv) {
         backend->shutdown();
     }
     consumer.shutdown();
-    return 0;
+    return exit_code;
 }
