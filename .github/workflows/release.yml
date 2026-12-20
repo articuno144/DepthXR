@@ -11,9 +11,24 @@ on:
 jobs:
   build-windows:
     runs-on: windows-latest
+    # The release step at the end creates a GitHub release, which needs write access to contents.
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Check that the tag matches VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION -TotalCount 1).Trim()
+          $tag = $env:GITHUB_REF_NAME -creplace '^v', ''
+          if ($tag -cne $version) {
+            Write-Host "::error::Tag $env:GITHUB_REF_NAME does not match the VERSION file, which holds $version."
+            exit 1
+          }
+          Write-Host "Tag $env:GITHUB_REF_NAME matches VERSION $version."
 
       - name: Setup MSVC Developer Command Prompt (x64)
         uses: ilammy/msvc-dev-cmd@v1
