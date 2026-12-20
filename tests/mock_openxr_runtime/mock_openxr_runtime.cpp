@@ -2,6 +2,21 @@
 // Allows full end-to-end verification of DepthXRHost + PicoSpaceProOpenXRBackend through
 // the genuine Khronos openxr_loader without requiring physical HMD hardware attached.
 // Set XR_RUNTIME_JSON=<path>/depthxr_mock_openxr.json and optionally DEPTHXR_MOCK_DUMP_DIR=<dir>.
+//
+// It also rejects what a conformant runtime rejects: extensions it does not list, swapchain
+// formats it does not list, frame and swapchain-image calls out of order or with the session
+// not running, cylinder layers without the cylinder extension, and xrBeginSession or
+// xrEndSession in the wrong session state.
+//
+// Environment switches, all off unless set, each reproducing a condition that otherwise needs
+// real hardware:
+//   DEPTHXR_MOCK_LOSE_SESSION_AFTER=<N>   send XR_SESSION_STATE_LOSS_PENDING after N frames
+//   DEPTHXR_MOCK_LOSE_INSTANCE_AFTER=<N>  send XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING after N frames
+//   DEPTHXR_MOCK_EXIT_AFTER=<N>           send STOPPING, IDLE then EXITING after N frames
+//   DEPTHXR_MOCK_NO_RGBA8=1               list only BGRA swapchain formats
+//   DEPTHXR_MOCK_NO_CYLINDER=1            do not list XR_KHR_composition_layer_cylinder
+//   DEPTHXR_MOCK_FOREIGN_LUID=1           require an adapter LUID no adapter has, and feature level 12_1
+//   DEPTHXR_MOCK_NO_BLEND_MODES=1         do not expose xrEnumerateEnvironmentBlendModes
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -25,10 +40,12 @@
 #include <stb/stb_image_write.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -48,6 +65,8 @@ struct MockSwapchain {
     std::vector<ComPtr<ID3D11Texture2D>> images;
     uint32_t next_index = 0;
     uint32_t last_released_index = 0;
+    bool image_acquired = false;
+    bool image_waited = false;
 };
 
 struct MockState {
@@ -55,10 +74,22 @@ struct MockState {
     bool instance_created = false;
     bool session_created = false;
     bool session_running = false;
+    bool gfx_reqs_queried = false;
     bool sent_ready_event = false;
     bool sent_sync_event = false;
     bool sent_focused_event = false;
     bool cylinder_enabled = false;
+    XrSessionState session_state = XR_SESSION_STATE_UNKNOWN;
+    bool frame_waited = false;
+    bool frame_begun = false;
+
+    // Scripted conditions a real headset produces and this runtime cannot, enabled per run
+    // through the DEPTHXR_MOCK_* environment variables.
+    std::vector<XrSessionState> scripted_states;
+    bool scripted_instance_loss = false;
+    uint64_t lose_session_after = 0;
+    uint64_t lose_instance_after = 0;
+    uint64_t exit_after = 0;
 
     ComPtr<ID3D11Device> d3d11_device;
     ComPtr<ID3D11DeviceContext> d3d11_context;
@@ -82,6 +113,33 @@ std::string get_env_str(const char* name) {
     char buf[MAX_PATH] = {};
     DWORD len = GetEnvironmentVariableA(name, buf, MAX_PATH);
     return (len > 0 && len < MAX_PATH) ? std::string(buf, len) : std::string();
+}
+
+bool env_flag(const char* name) {
+    const std::string v = get_env_str(name);
+    return !v.empty() && v != "0";
+}
+
+uint64_t env_count(const char* name) {
+    const std::string v = get_env_str(name);
+    return v.empty() ? 0ull : std::strtoull(v.c_str(), nullptr, 10);
+}
+
+std::vector<const char*> supported_extensions() {
+    std::vector<const char*> exts{ XR_KHR_D3D11_ENABLE_EXTENSION_NAME };
+    if (!env_flag("DEPTHXR_MOCK_NO_CYLINDER")) {
+        exts.push_back(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
+    }
+    return exts;
+}
+
+std::vector<int64_t> supported_swapchain_formats() {
+    if (env_flag("DEPTHXR_MOCK_NO_RGBA8")) {
+        return { static_cast<int64_t>(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB),
+                 static_cast<int64_t>(DXGI_FORMAT_B8G8R8A8_UNORM) };
+    }
+    return { static_cast<int64_t>(DXGI_FORMAT_R8G8B8A8_UNORM),
+             static_cast<int64_t>(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) };
 }
 
 bool readback_and_save_png(
@@ -163,18 +221,15 @@ void write_mock_summary() {
 XrResult XRAPI_CALL mock_xrEnumerateInstanceExtensionProperties(
     const char*, uint32_t cap, uint32_t* count_out, XrExtensionProperties* props)
 {
-    static const char* kExts[] = {
-        XR_KHR_D3D11_ENABLE_EXTENSION_NAME,
-        XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME
-    };
-    constexpr uint32_t kNum = 2;
-    if (count_out) *count_out = kNum;
+    const auto exts = supported_extensions();
+    const uint32_t num = static_cast<uint32_t>(exts.size());
+    if (count_out) *count_out = num;
     if (cap == 0) return XR_SUCCESS;
-    if (cap < kNum) return XR_ERROR_SIZE_INSUFFICIENT;
-    for (uint32_t i = 0; i < kNum; ++i) {
+    if (cap < num) return XR_ERROR_SIZE_INSUFFICIENT;
+    for (uint32_t i = 0; i < num; ++i) {
         props[i].type = XR_TYPE_EXTENSION_PROPERTIES;
         props[i].next = nullptr;
-        std::strncpy(props[i].extensionName, kExts[i], XR_MAX_EXTENSION_NAME_SIZE - 1);
+        std::strncpy(props[i].extensionName, exts[i], XR_MAX_EXTENSION_NAME_SIZE - 1);
         props[i].extensionName[XR_MAX_EXTENSION_NAME_SIZE - 1] = '\0';
         props[i].extensionVersion = 1;
     }
@@ -183,8 +238,38 @@ XrResult XRAPI_CALL mock_xrEnumerateInstanceExtensionProperties(
 
 XrResult XRAPI_CALL mock_xrCreateInstance(const XrInstanceCreateInfo* info, XrInstance* instance) {
     std::lock_guard<std::mutex> lock(g_mock.mutex);
+
+    const auto exts = supported_extensions();
+    bool cylinder_requested = false;
+    if (info && info->enabledExtensionCount > 0) {
+        if (!info->enabledExtensionNames) return XR_ERROR_VALIDATION_FAILURE;
+        for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
+            const char* want = info->enabledExtensionNames[i];
+            bool listed = false;
+            for (const char* have : exts) {
+                if (std::strcmp(want, have) == 0) listed = true;
+            }
+            if (!listed) {
+                std::fprintf(stderr, "[MockOpenXR] xrCreateInstance rejected unlisted extension '%s'\n", want);
+                return XR_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            if (std::strcmp(want, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME) == 0) {
+                cylinder_requested = true;
+            }
+        }
+    }
+
     g_mock.instance_created = true;
-    g_mock.cylinder_enabled = false;
+    g_mock.cylinder_enabled = cylinder_requested;
+    g_mock.gfx_reqs_queried = false;
+    g_mock.session_state = XR_SESSION_STATE_UNKNOWN;
+    g_mock.frame_waited = false;
+    g_mock.frame_begun = false;
+    g_mock.scripted_states.clear();
+    g_mock.scripted_instance_loss = false;
+    g_mock.lose_session_after = env_count("DEPTHXR_MOCK_LOSE_SESSION_AFTER");
+    g_mock.lose_instance_after = env_count("DEPTHXR_MOCK_LOSE_INSTANCE_AFTER");
+    g_mock.exit_after = env_count("DEPTHXR_MOCK_EXIT_AFTER");
     g_mock.frames_ended = 0;
     g_mock.stereo_quad_frames = 0;
     g_mock.stereo_cylinder_frames = 0;
@@ -195,13 +280,6 @@ XrResult XRAPI_CALL mock_xrCreateInstance(const XrInstanceCreateInfo* info, XrIn
         std::filesystem::create_directories(g_mock.dump_dir);
     }
 
-    if (info && info->enabledExtensionNames) {
-        for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
-            if (std::strcmp(info->enabledExtensionNames[i], XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME) == 0) {
-                g_mock.cylinder_enabled = true;
-            }
-        }
-    }
     *instance = reinterpret_cast<XrInstance>(static_cast<uintptr_t>(0x1111));
     return XR_SUCCESS;
 }
@@ -268,11 +346,18 @@ XrResult XRAPI_CALL mock_xrGetD3D11GraphicsRequirementsKHR(
             }
         }
     }
+    if (env_flag("DEPTHXR_MOCK_FOREIGN_LUID")) {
+        reqs->adapterLuid = { 0xFEEDFACE, 0x7777 };
+        reqs->minFeatureLevel = D3D_FEATURE_LEVEL_12_1;
+    }
+    std::lock_guard<std::mutex> lock(g_mock.mutex);
+    g_mock.gfx_reqs_queried = true;
     return XR_SUCCESS;
 }
 
 XrResult XRAPI_CALL mock_xrCreateSession(XrInstance, const XrSessionCreateInfo* info, XrSession* session) {
     std::lock_guard<std::mutex> lock(g_mock.mutex);
+    if (!g_mock.gfx_reqs_queried) return XR_ERROR_GRAPHICS_REQUIREMENTS_CALL_MISSING;
     const auto* next = reinterpret_cast<const XrBaseInStructure*>(info ? info->next : nullptr);
     while (next) {
         if (next->type == XR_TYPE_GRAPHICS_BINDING_D3D11_KHR) {
@@ -289,6 +374,9 @@ XrResult XRAPI_CALL mock_xrCreateSession(XrInstance, const XrSessionCreateInfo* 
 
     g_mock.session_created = true;
     g_mock.session_running = false;
+    g_mock.session_state = XR_SESSION_STATE_IDLE;
+    g_mock.frame_waited = false;
+    g_mock.frame_begun = false;
     g_mock.sent_ready_event = false;
     g_mock.sent_sync_event = false;
     g_mock.sent_focused_event = false;
@@ -302,14 +390,28 @@ XrResult XRAPI_CALL mock_xrDestroySession(XrSession) {
     g_mock.swapchains.clear();
     g_mock.session_created = false;
     g_mock.session_running = false;
+    g_mock.session_state = XR_SESSION_STATE_UNKNOWN;
+    g_mock.scripted_states.clear();
     return XR_SUCCESS;
 }
 
 XrResult XRAPI_CALL mock_xrPollEvent(XrInstance, XrEventDataBuffer* ev) {
     std::lock_guard<std::mutex> lock(g_mock.mutex);
+    if (!ev) return XR_ERROR_VALIDATION_FAILURE;
+
+    if (g_mock.scripted_instance_loss) {
+        g_mock.scripted_instance_loss = false;
+        auto* il = reinterpret_cast<XrEventDataInstanceLossPending*>(ev);
+        il->type = XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING;
+        il->next = nullptr;
+        il->lossTime = 0;
+        std::fprintf(stderr, "[MockOpenXR] scripted instance loss\n");
+        return XR_SUCCESS;
+    }
     if (!g_mock.session_created) return XR_EVENT_UNAVAILABLE;
 
     auto emit_state = [&](XrSessionState st) {
+        g_mock.session_state = st;
         auto* sc = reinterpret_cast<XrEventDataSessionStateChanged*>(ev);
         sc->type = XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED;
         sc->next = nullptr;
@@ -333,18 +435,32 @@ XrResult XRAPI_CALL mock_xrPollEvent(XrInstance, XrEventDataBuffer* ev) {
         emit_state(XR_SESSION_STATE_FOCUSED);
         return XR_SUCCESS;
     }
+    if (!g_mock.scripted_states.empty()) {
+        const XrSessionState st = g_mock.scripted_states.front();
+        g_mock.scripted_states.erase(g_mock.scripted_states.begin());
+        std::fprintf(stderr, "[MockOpenXR] scripted session state %d\n", static_cast<int>(st));
+        emit_state(st);
+        return XR_SUCCESS;
+    }
     return XR_EVENT_UNAVAILABLE;
 }
 
-XrResult XRAPI_CALL mock_xrBeginSession(XrSession, const XrSessionBeginInfo*) {
+XrResult XRAPI_CALL mock_xrBeginSession(XrSession, const XrSessionBeginInfo* info) {
     std::lock_guard<std::mutex> lock(g_mock.mutex);
+    if (!info) return XR_ERROR_VALIDATION_FAILURE;
+    if (g_mock.session_running) return XR_ERROR_SESSION_RUNNING;
+    if (g_mock.session_state != XR_SESSION_STATE_READY) return XR_ERROR_SESSION_NOT_READY;
     g_mock.session_running = true;
     return XR_SUCCESS;
 }
 
 XrResult XRAPI_CALL mock_xrEndSession(XrSession) {
     std::lock_guard<std::mutex> lock(g_mock.mutex);
+    if (!g_mock.session_running) return XR_ERROR_SESSION_NOT_RUNNING;
+    if (g_mock.session_state != XR_SESSION_STATE_STOPPING) return XR_ERROR_SESSION_NOT_STOPPING;
     g_mock.session_running = false;
+    g_mock.frame_waited = false;
+    g_mock.frame_begun = false;
     return XR_SUCCESS;
 }
 
@@ -359,15 +475,14 @@ XrResult XRAPI_CALL mock_xrDestroySpace(XrSpace) {
 }
 
 XrResult XRAPI_CALL mock_xrEnumerateSwapchainFormats(XrSession, uint32_t cap, uint32_t* count_out, int64_t* fmts) {
-    static const int64_t kFmts[] = {
-        static_cast<int64_t>(DXGI_FORMAT_R8G8B8A8_UNORM),
-        static_cast<int64_t>(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
-    };
-    if (count_out) *count_out = 2;
+    const auto supported = supported_swapchain_formats();
+    const uint32_t num = static_cast<uint32_t>(supported.size());
+    if (count_out) *count_out = num;
     if (cap == 0) return XR_SUCCESS;
-    if (cap < 2) return XR_ERROR_SIZE_INSUFFICIENT;
-    fmts[0] = kFmts[0];
-    fmts[1] = kFmts[1];
+    if (cap < num) return XR_ERROR_SIZE_INSUFFICIENT;
+    for (uint32_t i = 0; i < num; ++i) {
+        fmts[i] = supported[i];
+    }
     return XR_SUCCESS;
 }
 
@@ -383,6 +498,13 @@ XrResult XRAPI_CALL mock_xrEnumerateEnvironmentBlendModes(
 XrResult XRAPI_CALL mock_xrCreateSwapchain(XrSession, const XrSwapchainCreateInfo* info, XrSwapchain* sc_out) {
     std::lock_guard<std::mutex> lock(g_mock.mutex);
     if (!g_mock.d3d11_device || !info) return XR_ERROR_VALIDATION_FAILURE;
+
+    const auto supported = supported_swapchain_formats();
+    if (std::find(supported.begin(), supported.end(), info->format) == supported.end()) {
+        std::fprintf(stderr, "[MockOpenXR] xrCreateSwapchain rejected unsupported format %lld\n",
+            static_cast<long long>(info->format));
+        return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
+    }
 
     MockSwapchain sc;
     sc.width = info->width;
@@ -441,12 +563,23 @@ XrResult XRAPI_CALL mock_xrAcquireSwapchainImage(XrSwapchain sc_h, const XrSwapc
     std::lock_guard<std::mutex> lock(g_mock.mutex);
     auto it = g_mock.swapchains.find(reinterpret_cast<uintptr_t>(sc_h));
     if (it == g_mock.swapchains.end()) return XR_ERROR_HANDLE_INVALID;
+    if (it->second.image_acquired) {
+        std::fprintf(stderr, "[MockOpenXR] xrAcquireSwapchainImage called twice without a release\n");
+        return XR_ERROR_CALL_ORDER_INVALID;
+    }
     *idx = it->second.next_index % static_cast<uint32_t>(it->second.images.size());
     it->second.next_index += 1;
+    it->second.image_acquired = true;
+    it->second.image_waited = false;
     return XR_SUCCESS;
 }
 
-XrResult XRAPI_CALL mock_xrWaitSwapchainImage(XrSwapchain, const XrSwapchainImageWaitInfo*) {
+XrResult XRAPI_CALL mock_xrWaitSwapchainImage(XrSwapchain sc_h, const XrSwapchainImageWaitInfo*) {
+    std::lock_guard<std::mutex> lock(g_mock.mutex);
+    auto it = g_mock.swapchains.find(reinterpret_cast<uintptr_t>(sc_h));
+    if (it == g_mock.swapchains.end()) return XR_ERROR_HANDLE_INVALID;
+    if (!it->second.image_acquired) return XR_ERROR_CALL_ORDER_INVALID;
+    it->second.image_waited = true;
     return XR_SUCCESS;
 }
 
@@ -454,20 +587,38 @@ XrResult XRAPI_CALL mock_xrReleaseSwapchainImage(XrSwapchain sc_h, const XrSwapc
     std::lock_guard<std::mutex> lock(g_mock.mutex);
     auto it = g_mock.swapchains.find(reinterpret_cast<uintptr_t>(sc_h));
     if (it == g_mock.swapchains.end()) return XR_ERROR_HANDLE_INVALID;
+    if (!it->second.image_acquired || !it->second.image_waited) {
+        std::fprintf(stderr, "[MockOpenXR] xrReleaseSwapchainImage without a waited acquire\n");
+        return XR_ERROR_CALL_ORDER_INVALID;
+    }
     it->second.last_released_index = (it->second.next_index - 1) % static_cast<uint32_t>(it->second.images.size());
+    it->second.image_acquired = false;
+    it->second.image_waited = false;
     return XR_SUCCESS;
 }
 
 XrResult XRAPI_CALL mock_xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* fs) {
+    std::lock_guard<std::mutex> lock(g_mock.mutex);
+    if (!fs) return XR_ERROR_VALIDATION_FAILURE;
+    if (!g_mock.session_running) return XR_ERROR_SESSION_NOT_RUNNING;
     const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     fs->predictedDisplayTime = now_ns + 11111111LL;
     fs->predictedDisplayPeriod = 11111111LL; // 90 Hz (PICO Space Pro)
     fs->shouldRender = XR_TRUE;
+    g_mock.frame_waited = true;
     return XR_SUCCESS;
 }
 
 XrResult XRAPI_CALL mock_xrBeginFrame(XrSession, const XrFrameBeginInfo*) {
+    std::lock_guard<std::mutex> lock(g_mock.mutex);
+    if (!g_mock.session_running) return XR_ERROR_SESSION_NOT_RUNNING;
+    if (!g_mock.frame_waited) {
+        std::fprintf(stderr, "[MockOpenXR] xrBeginFrame without a preceding xrWaitFrame\n");
+        return XR_ERROR_CALL_ORDER_INVALID;
+    }
+    g_mock.frame_waited = false;
+    g_mock.frame_begun = true;
     return XR_SUCCESS;
 }
 
@@ -499,8 +650,26 @@ XrResult XRAPI_CALL mock_xrLocateViews(
 XrResult XRAPI_CALL mock_xrEndFrame(XrSession, const XrFrameEndInfo* fei) {
     std::lock_guard<std::mutex> lock(g_mock.mutex);
     if (!fei) return XR_ERROR_VALIDATION_FAILURE;
+    if (!g_mock.session_running) return XR_ERROR_SESSION_NOT_RUNNING;
+    if (!g_mock.frame_begun) {
+        std::fprintf(stderr, "[MockOpenXR] xrEndFrame without a preceding xrBeginFrame\n");
+        return XR_ERROR_CALL_ORDER_INVALID;
+    }
+    if (fei->layerCount > 0 && !fei->layers) return XR_ERROR_VALIDATION_FAILURE;
+    g_mock.frame_begun = false;
 
     g_mock.frames_ended += 1;
+    if (g_mock.lose_session_after != 0 && g_mock.frames_ended == g_mock.lose_session_after) {
+        g_mock.scripted_states.push_back(XR_SESSION_STATE_LOSS_PENDING);
+    }
+    if (g_mock.lose_instance_after != 0 && g_mock.frames_ended == g_mock.lose_instance_after) {
+        g_mock.scripted_instance_loss = true;
+    }
+    if (g_mock.exit_after != 0 && g_mock.frames_ended == g_mock.exit_after) {
+        g_mock.scripted_states.push_back(XR_SESSION_STATE_STOPPING);
+        g_mock.scripted_states.push_back(XR_SESSION_STATE_IDLE);
+        g_mock.scripted_states.push_back(XR_SESSION_STATE_EXITING);
+    }
 
     ID3D11Texture2D* left_tex = nullptr;
     ID3D11Texture2D* right_tex = nullptr;
@@ -508,11 +677,15 @@ XrResult XRAPI_CALL mock_xrEndFrame(XrSession, const XrFrameEndInfo* fei) {
 
     for (uint32_t i = 0; i < fei->layerCount; ++i) {
         const auto* base = fei->layers[i];
-        if (!base) continue;
+        if (!base) return XR_ERROR_LAYER_INVALID;
 
         XrSwapchain sc_h = XR_NULL_HANDLE;
         XrEyeVisibility vis = XR_EYE_VISIBILITY_BOTH;
         if (base->type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR) {
+            if (!g_mock.cylinder_enabled) {
+                std::fprintf(stderr, "[MockOpenXR] cylinder layer submitted without the cylinder extension\n");
+                return XR_ERROR_LAYER_INVALID;
+            }
             const auto* cyl = reinterpret_cast<const XrCompositionLayerCylinderKHR*>(base);
             sc_h = cyl->subImage.swapchain;
             vis = cyl->eyeVisibility;
@@ -579,6 +752,12 @@ XrResult XRAPI_CALL mock_xrEndFrame(XrSession, const XrFrameEndInfo* fei) {
 XrResult XRAPI_CALL mock_xrGetInstanceProcAddr(XrInstance, const char* name, PFN_xrVoidFunction* fn) {
     if (!name || !fn) return XR_ERROR_VALIDATION_FAILURE;
     *fn = nullptr;
+
+    // Reproduces a runtime that does not expose a function the host calls unconditionally.
+    if (env_flag("DEPTHXR_MOCK_NO_BLEND_MODES") &&
+        std::strcmp(name, "xrEnumerateEnvironmentBlendModes") == 0) {
+        return XR_ERROR_FUNCTION_UNSUPPORTED;
+    }
 
 #define MATCH_XR(func) if (std::strcmp(name, #func) == 0) { *fn = reinterpret_cast<PFN_xrVoidFunction>(&mock_##func); return XR_SUCCESS; }
     MATCH_XR(xrEnumerateInstanceExtensionProperties)
