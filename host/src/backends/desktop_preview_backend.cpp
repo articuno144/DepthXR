@@ -3,9 +3,12 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb/stb_image_write.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 namespace depthxr {
@@ -33,8 +36,14 @@ bool DesktopPreviewBackend::initialize(
     context_ = d3d11_context;
     cfg_ = cfg;
     if (!cfg_.dump_dir.empty()) {
-        std::filesystem::create_directories(cfg_.dump_dir);
+        std::error_code ec;
+        std::filesystem::create_directories(cfg_.dump_dir, ec);
+        if (ec) {
+            out_error = "Cannot create dump directory '" + cfg_.dump_dir + "': " + ec.message();
+            return false;
+        }
     }
+    next_submit_tp_ = std::chrono::steady_clock::now();
     return true;
 }
 
@@ -96,8 +105,15 @@ bool DesktopPreviewBackend::dump_png_pair(const StereoFrameInput& frame, uint64_
     char fname_l[128], fname_r[128];
     std::snprintf(fname_l, sizeof(fname_l), "frame_%04llu_left.png", static_cast<unsigned long long>(capture_idx));
     std::snprintf(fname_r, sizeof(fname_r), "frame_%04llu_right.png", static_cast<unsigned long long>(capture_idx));
-    stbi_write_png((dir / fname_l).string().c_str(), static_cast<int>(w), static_cast<int>(h), 4, left_rgba.data(), static_cast<int>(w * 4));
-    stbi_write_png((dir / fname_r).string().c_str(), static_cast<int>(w), static_cast<int>(h), 4, right_rgba.data(), static_cast<int>(w * 4));
+    const bool wrote_left = stbi_write_png((dir / fname_l).string().c_str(),
+        static_cast<int>(w), static_cast<int>(h), 4, left_rgba.data(), static_cast<int>(w * 4)) != 0;
+    const bool wrote_right = stbi_write_png((dir / fname_r).string().c_str(),
+        static_cast<int>(w), static_cast<int>(h), 4, right_rgba.data(), static_cast<int>(w * 4)) != 0;
+    if (!wrote_left || !wrote_right) {
+        std::fprintf(stderr, "[DepthXRHost] Could not write the diagnostic PNG pair into %s\n",
+            cfg_.dump_dir.c_str());
+        return false;
+    }
     return true;
 }
 
@@ -105,15 +121,30 @@ bool DesktopPreviewBackend::submit_stereo_frame(
     const StereoFrameInput& frame,
     HeadsetTelemetry& out_telemetry)
 {
-    submitted_count_ += 1;
+    // The host loop sleeps only while the session is idle and this sink always reports an
+    // active one, so it paces itself instead of spinning a core at HIGH_PRIORITY_CLASS.
+    const auto frame_period = std::chrono::microseconds(static_cast<long long>(
+        1000000.0f / std::max(30.0f, profile_.caps.preferred_refresh_hz)));
+    const auto before_pace = std::chrono::steady_clock::now();
+    if (before_pace < next_submit_tp_) {
+        std::this_thread::sleep_for(next_submit_tp_ - before_pace);
+    }
     const auto now = std::chrono::steady_clock::now();
+    next_submit_tp_ = now + frame_period;
     const float dt = std::chrono::duration<float, std::milli>(now - last_tp_).count();
     last_tp_ = now;
 
-    if (!cfg_.dump_dir.empty() &&
-        frame.left_texture && frame.right_texture && frame.width > 0 && frame.height > 0 &&
-        (submitted_count_ == 1 || submitted_count_ % 30 == 0)) {
-        dump_png_pair(frame, submitted_count_);
+    const bool has_eyes = frame.left_texture && frame.right_texture && frame.width > 0 && frame.height > 0;
+    if (has_eyes && frame.frame_index != last_frame_index_) {
+        last_frame_index_ = frame.frame_index;
+        new_frames_ += 1;
+        if (!cfg_.dump_dir.empty() && dumps_written_ < kMaxDumpPairs &&
+            (new_frames_ == 1 || new_frames_ % 30 == 0))
+        {
+            if (dump_png_pair(frame, new_frames_)) {
+                dumps_written_ += 1;
+            }
+        }
     }
 
     out_telemetry = {};
@@ -130,6 +161,9 @@ void DesktopPreviewBackend::shutdown() {
     staging_left_.Reset();
     staging_right_.Reset();
     staging_w_ = staging_h_ = 0;
+    last_frame_index_ = 0;
+    new_frames_ = 0;
+    dumps_written_ = 0;
     device_ = nullptr;
     context_ = nullptr;
 }

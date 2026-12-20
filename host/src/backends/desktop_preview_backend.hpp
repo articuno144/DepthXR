@@ -39,6 +39,8 @@ public:
     void shutdown() override;
 
 private:
+    static constexpr uint32_t kMaxDumpPairs = 32;
+
     bool ensure_staging(uint32_t width, uint32_t height);
     bool dump_png_pair(const StereoFrameInput& frame, uint64_t capture_idx);
 
@@ -51,8 +53,11 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> staging_right_;
     uint32_t staging_w_ = 0;
     uint32_t staging_h_ = 0;
-    uint64_t submitted_count_ = 0;
+    uint64_t last_frame_index_ = 0;
+    uint64_t new_frames_ = 0;
+    uint32_t dumps_written_ = 0;
     std::chrono::steady_clock::time_point last_tp_ = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point next_submit_tp_ = std::chrono::steady_clock::now();
 };
 
 }
