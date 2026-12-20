@@ -50,3 +50,21 @@ file(GENERATE
     OUTPUT "$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json"
     CONTENT "{\n  \"file_format_version\": \"1.0.0\",\n  \"runtime\": {\n    \"name\": \"DepthXR PICO Space Pro OpenXR Loopback\",\n    \"library_path\": \"$<TARGET_FILE:depthxr_mock_openxr>\"\n  }\n}\n"
 )
+
+# 3. DepthXRHost smoke test through the genuine Khronos loader and the mock runtime.
+# Needs no game and writes no registry value. It creates a D3D11 device on the default
+# adapter, hence the gpu label. It skips when another host already owns the headset.
+add_test(NAME depthxr_host_mock_openxr_smoke
+    COMMAND "$<TARGET_FILE:DepthXRHost>"
+        --eager-session
+        --no-register
+        --exit-after-frames 200
+        --timeout-sec 30
+)
+set_tests_properties(depthxr_host_mock_openxr_smoke PROPERTIES
+    LABELS gpu
+    TIMEOUT 90
+    ENVIRONMENT "XR_RUNTIME_JSON=$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json"
+    PASS_REGULAR_EXPRESSION "Reached target frames"
+    SKIP_REGULAR_EXPRESSION "already running"
+)
