@@ -131,23 +131,51 @@ std::vector<DWORD> find_pids_by_name(const wchar_t* target_exe) {
 // Probes SteamVR's SteamVR_Namespace pipe before xrCreateInstance so a deadlocked vrserver
 // never hangs xrCreateInstance forever. When healthy, returns in < 1 ms without touching SteamVR.
 bool recover_hung_steamvr_if_needed(std::string& out_error) {
+    // A pipe that does not exist yet is not a deadlock, so a missing pipe only counts once it
+    // has stayed missing across several probes over this long.
+    static std::chrono::steady_clock::time_point s_first_missing_tp{};
+    static int s_missing_probes = 0;
+    const auto forget_missing_pipe = [] {
+        s_first_missing_tp = {};
+        s_missing_probes = 0;
+    };
+
     const std::string rt = read_active_openxr_runtime_json();
     if (rt.find("mock_openxr") != std::string::npos) return true;
     const bool is_steamvr =
         (rt.find("SteamVR") != std::string::npos) ||
         (rt.find("steamvr") != std::string::npos) ||
         (rt.find("steamxr") != std::string::npos);
-    if (!is_steamvr) return true;
+    if (!is_steamvr) {
+        forget_missing_pipe();
+        return true;
+    }
 
     const auto vr_pids = find_pids_by_name(L"vrserver.exe");
-    if (vr_pids.empty()) return true;
+    if (vr_pids.empty()) {
+        forget_missing_pipe();
+        return true;
+    }
 
     // Healthy vrserver responds to SteamVR_Namespace in < 4 ms; > 1.2 s proves a deadlock!
     if (WaitNamedPipeA("\\\\.\\pipe\\SteamVR_Namespace", 1200) != FALSE) {
+        forget_missing_pipe();
         return true;
     }
     const DWORD err = GetLastError();
-    if (err != ERROR_SEM_TIMEOUT && err != ERROR_FILE_NOT_FOUND) {
+    if (err == ERROR_FILE_NOT_FOUND) {
+        const auto probe_tp = std::chrono::steady_clock::now();
+        if (s_first_missing_tp == std::chrono::steady_clock::time_point{}) {
+            s_first_missing_tp = probe_tp;
+        }
+        s_missing_probes += 1;
+        const double missing_sec = std::chrono::duration<double>(probe_tp - s_first_missing_tp).count();
+        if (s_missing_probes < 2 || missing_sec < 10.0) {
+            out_error = "SteamVR is starting: vrserver.exe is running but its pipe is not up yet.";
+            return false;
+        }
+    } else if (err != ERROR_SEM_TIMEOUT) {
+        forget_missing_pipe();
         return true;
     }
 
@@ -186,6 +214,7 @@ bool recover_hung_steamvr_if_needed(std::string& out_error) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    forget_missing_pipe();
     std::printf("[PicoSpaceProOpenXR] Cleared hung SteamVR -> starting fresh OpenXR connection...\n");
     std::fflush(stdout);
     return true;
@@ -193,24 +222,34 @@ bool recover_hung_steamvr_if_needed(std::string& out_error) {
 
 }
 
+bool host_process_is_elevated() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    TOKEN_ELEVATION elevation{};
+    DWORD size = sizeof(elevation);
+    const bool ok = GetTokenInformation(token, TokenElevation, &elevation, size, &size) != FALSE;
+    CloseHandle(token);
+    return ok && elevation.TokenIsElevated != 0;
+}
+
 std::string read_active_openxr_runtime_json() {
-    char env_buf[MAX_PATH] = {};
-    const DWORD env_len = GetEnvironmentVariableA("XR_RUNTIME_JSON", env_buf, MAX_PATH);
-    if (env_len > 0 && env_len < MAX_PATH) {
-        return std::string("XR_RUNTIME_JSON=") + env_buf;
+    // The OpenXR loader ignores XR_RUNTIME_JSON above medium integrity, so an elevated host has
+    // to reason about the system runtime that will really be loaded.
+    if (!host_process_is_elevated()) {
+        char env_buf[MAX_PATH] = {};
+        const DWORD env_len = GetEnvironmentVariableA("XR_RUNTIME_JSON", env_buf, MAX_PATH);
+        if (env_len > 0 && env_len < MAX_PATH) {
+            return std::string("XR_RUNTIME_JSON=") + env_buf;
+        }
     }
 
-    HKEY hkey = nullptr;
-    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Khronos\\OpenXR\\1", 0, KEY_READ, &hkey) == ERROR_SUCCESS) {
-        char val[MAX_PATH] = {};
-        DWORD size = sizeof(val);
-        DWORD type = 0;
-        if (RegQueryValueExA(hkey, "ActiveRuntime", nullptr, &type, reinterpret_cast<LPBYTE>(val), &size) == ERROR_SUCCESS &&
-            (type == REG_SZ || type == REG_EXPAND_SZ) && val[0] != '\0') {
-            RegCloseKey(hkey);
-            return std::string("ActiveRuntime=") + val;
-        }
-        RegCloseKey(hkey);
+    char val[MAX_PATH] = {};
+    DWORD size = sizeof(val);
+    if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Khronos\\OpenXR\\1", "ActiveRuntime",
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, nullptr, val, &size) == ERROR_SUCCESS &&
+        val[0] != '\0')
+    {
+        return std::string("ActiveRuntime=") + val;
     }
     return "";
 }

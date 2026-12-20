@@ -104,6 +104,11 @@ void auto_configure_pico_openxr_runtime() {
     for (const char* path : candidates) {
         const DWORD attrs = GetFileAttributesA(path);
         if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            if (depthxr::host_process_is_elevated()) {
+                std::printf("[DepthXRHost] Found the PICO OpenXR runtime at %s, but this host runs elevated and the OpenXR loader ignores XR_RUNTIME_JSON above medium integrity.\n", path);
+                std::printf("[DepthXRHost] Run tools\\Switch_OpenXR_to_PICO.bat once to make PICO the system OpenXR runtime, or start the host without administrator rights.\n");
+                return;
+            }
             SetEnvironmentVariableA("XR_RUNTIME_JSON", path);
             std::printf("[DepthXRHost] Auto-selected PICO OpenXR runtime: %s\n", path);
             return;

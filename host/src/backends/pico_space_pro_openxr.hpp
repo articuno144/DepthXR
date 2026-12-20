@@ -17,6 +17,7 @@
 namespace depthxr {
 
 std::string read_active_openxr_runtime_json();
+bool host_process_is_elevated();
 
 class PicoSpaceProOpenXRBackend final : public IHeadsetBackend {
 public:
