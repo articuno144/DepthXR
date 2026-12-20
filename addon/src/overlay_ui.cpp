@@ -15,7 +15,7 @@ void draw_depthxr_overlay(AddonUiState& state) {
     if (!state.settings) return;
     StereoSettings& s = *state.settings;
 
-    ImGui::Text("DepthXR v1.0.2  |  Zero-Copy Stereo 3D -> OpenXR Bridge");
+    ImGui::TextUnformatted("DepthXR v" DEPTHXR_VERSION "  |  Zero-Copy Stereo 3D -> OpenXR Bridge");
     ImGui::Separator();
 
     bool host_alive = false;

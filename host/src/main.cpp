@@ -101,7 +101,7 @@ bool load_external_plugin(const std::string& dll_path) {
 
 void print_usage() {
     std::printf(
-        "DepthXRHost v1.0.2 - Zero-Copy Stereo 3D OpenXR Bridge Host\n"
+        "DepthXRHost v" DEPTHXR_VERSION " - Zero-Copy Stereo 3D OpenXR Bridge Host\n"
         "Usage: DepthXRHost.exe [options]\n\n"
         "Options:\n"
         "  --backend <id>           Headset backend ID (default: pico_space_pro)\n"
@@ -262,7 +262,7 @@ int main(int argc, char** argv) {
     }
 
     std::printf("=================================================================\n");
-    std::printf("  DepthXRHost v1.0.2  |  Backend: %s\n", backend->display_name().c_str());
+    std::printf("  DepthXRHost v" DEPTHXR_VERSION "  |  Backend: %s\n", backend->display_name().c_str());
     std::printf("  Target Profile: %s (%ux%u per eye @ %.0f Hz)\n",
         backend->profile().display_name.c_str(),
         backend->profile().caps.per_eye_width,
