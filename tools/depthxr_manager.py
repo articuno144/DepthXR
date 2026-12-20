@@ -22,7 +22,7 @@ import sys
 import urllib.request
 import zipfile
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BIN_DIR = REPO_ROOT / "build" / "bin"
@@ -125,7 +125,6 @@ def ensure_reshade64_dll() -> Path:
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Check local setup caches first (avoid re-downloading if user already has ReShade Add-on setup)
     local_setups = [
         CACHE_DIR / "ReShade_Setup_6.8.0_Addon.exe",
         Path.home() / "Downloads",
@@ -138,7 +137,6 @@ def ensure_reshade64_dll() -> Path:
                 if extract_reshade64_from_setup(f, cached):
                     return cached
 
-    # Download official ReShade Add-on setup from reshade.me
     setup_dest = CACHE_DIR / "ReShade_Setup_6.8.0_Addon.exe"
     print(f"[DepthXR] Downloading official ReShade 6.8.0 Add-on setup to {setup_dest} ...")
     req = urllib.request.Request(RESHADE_ADDON_URL, headers={"User-Agent": "DepthXR-Manager/1.0"})
@@ -210,10 +208,8 @@ def install_to_game(
         "backed_up_files": {},
     }
     if manifest_path.exists():
-        # Clean previous install before reinstalling cleanly
         uninstall_from_game(exe_path)
 
-    # 1. Install ReShade64 proxy DLL (backing up existing proxy if present)
     proxy_dst = game_dir / proxy_name
     if proxy_dst.exists():
         bak = game_dir / f"{proxy_name}.depthxr_backup"
@@ -222,16 +218,13 @@ def install_to_game(
     shutil.copy2(reshade_dll, proxy_dst)
     manifest["installed_files"].append(proxy_name)
 
-    # 2. Install DepthXR.addon64
     addon_dst = game_dir / "DepthXR.addon64"
     shutil.copy2(addon_src, addon_dst)
     manifest["installed_files"].append("DepthXR.addon64")
 
-    # 3. Create minimal ReShade.ini if absent
     if write_minimal_reshade_ini(game_dir):
         manifest["installed_files"].append("ReShade.ini")
 
-    # 4. Copy matching game preset -> DepthXR.json if absent, and wire zero-click auto-launch
     host_exe = None
     try:
         host_exe = find_built_binary("DepthXRHost.exe")
@@ -285,7 +278,6 @@ def uninstall_from_game(exe_path: Path) -> bool:
             if bak.exists():
                 shutil.move(str(bak), str(target))
 
-    # Also clean ReShade runtime logs only if we installed ReShade
     for extra in ("ReShade.log", "ReShade.log1"):
         ep = game_dir / extra
         if ep.exists() and "ReShade.ini" in manifest.get("installed_files", []):
@@ -363,8 +355,7 @@ def launch_host(backend: str = "pico_space_pro", flat_screen: bool = False):
     host_exe = find_built_binary("DepthXRHost.exe")
     register_host_path_in_registry(host_exe)
     cmd = [str(host_exe), "--backend", backend, "--floating-window"]
-    if flat_screen:
-        cmd.append("--flat-screen")
+    _ = flat_screen
     print(f"[DepthXR] Launching: {' '.join(cmd)}")
     subprocess.run(cmd)
 
@@ -396,18 +387,15 @@ def run_gui():
     tree.column("exe", width=360)
     tree.pack(fill=tk.BOTH, expand=True, padx=10, pady=6)
 
-    games_cache: List[Dict] = []
-
     def refresh():
-        nonlocal games_cache
         for row in tree.get_children():
             tree.delete(row)
-        games_cache = scan_steam_games()
-        for g in games_cache:
+        games = scan_steam_games()
+        for g in games:
             st = "Installed" if g["installed"] else "Not Installed"
             safe = f"WARN: {','.join(g['anticheat'])}" if g["anticheat"] else "Clean (Safe)"
             tree.insert("", tk.END, values=(g["name"], st, safe, g["exe"]))
-        status_var.set(f"Found {len(games_cache)} 64-bit Steam games.")
+        status_var.set(f"Found {len(games)} 64-bit Steam games.")
 
     def selected_exe() -> Optional[Path]:
         sel = tree.selection()
@@ -454,7 +442,11 @@ def run_gui():
     def on_start_host():
         try:
             host_exe = find_built_binary("DepthXRHost.exe")
-            subprocess.Popen([str(host_exe), "--backend", "pico_space_pro"], creationflags=subprocess.CREATE_NEW_CONSOLE)
+            register_host_path_in_registry(host_exe)
+            subprocess.Popen(
+                [str(host_exe), "--backend", "pico_space_pro", "--floating-window"],
+                creationflags=subprocess.CREATE_NEW_CONSOLE,
+            )
             status_var.set("Launched DepthXRHost.exe (PICO Space Pro OpenXR backend).")
         except Exception as e:
             messagebox.showerror("DepthXR Host Error", str(e))

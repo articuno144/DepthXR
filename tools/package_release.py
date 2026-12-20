@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
-"""Package a clean, ready-to-run DepthXR Windows x64 ZIP archive for end users."""
 
 import argparse
-import shutil
 import zipfile
 from pathlib import Path
 
@@ -22,7 +20,6 @@ def package_release(version: str, out_dir: Path) -> Path:
     archive_name = f"DepthXR-{version}-win64.zip"
     zip_path = out_dir / archive_name
 
-    # Root launcher bat so unzipped users can double-click DepthXR.bat directly in the top folder
     root_launcher = (
         "@echo off\r\n"
         "setlocal\r\n"

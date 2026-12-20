@@ -1,12 +1,3 @@
-// DepthXR High-Quality GPU Stereo DIBR Compute Pipeline
-// Pass 1: CS_PrepareDepth      - Linearize hardware Z, detect HUD pixels, 2D anti-halo dilation +
-//                                color-guided alpha-matting fur/hair/glass foreground snapping
-// Pass 2: CS_StereoSynthesize  - Bidirectional continuous-surface parallax-occlusion search +
-//                                foreground-only cliff splatting + disocclusion depth mask
-// Pass 3: CS_TemporalInpaint   - Alpha-matting fringe decontamination (removes detached fur/bloom/DoF
-//                                halos) + 112-px coarse-to-fine fringe-skipped 2D zero-comb inpainting
-// Pass 4: CS_DesktopPreview    - Optional local monitor diagnostic preview (SBS / Anaglyph / Depth / Mask)
-
 cbuffer StereoParamsCB : register(b0)
 {
     uint2  gColorSize;
@@ -38,7 +29,7 @@ cbuffer StereoParamsCB : register(b0)
     uint   gHasValidDepth;
     uint   gHasHistory;
     uint   gPreviewMode;
-    uint   gFrameIndex;
+    uint   gPadFrameIndex;
 
     float2 gDepthVpOrigin;
     float2 gDepthVpScale;
@@ -51,10 +42,6 @@ cbuffer StereoParamsCB : register(b0)
 };
 
 SamplerState gLinearClamp : register(s0);
-
-// ============================================================================
-// Shared helper functions (mirroring common/include/depthxr/stereo_params.hpp)
-// ============================================================================
 
 float LinearizeDepth(float rawZ)
 {
@@ -101,16 +88,12 @@ float ComputeDisparityPx(float linDepth01, float widthF)
     float invC = 1.0f / (conv + kDisparityDepthOffset);
     float rawParallax = (invC - invD) * 0.0055f * gSeparation;
 
-    // Asymmetric comfort clamp: keep close-up foreground pop-out gentle (60% of maxPct)
-    // so close-up cutscenes never cause eye strain or giant disocclusion gaps, while
-    // preserving full deep background stereo vistas up to +maxPct.
     float maxPct = clamp(gMaxDisparityPct, 0.2f, 8.0f) * 0.01f;
     return clamp(rawParallax, -maxPct * 0.60f, maxPct) * widthF;
 }
 
 float3 SoftTonemapSDR(float3 c)
 {
-    // Gracefully compress HDR values > 1.0 while keeping SDR [0..1] untouched
     float peak = max(c.r, max(c.g, c.b));
     if (peak <= 1.0f)
     {
@@ -120,11 +103,6 @@ float3 SoftTonemapSDR(float3 c)
     return saturate(c * (mappedPeak / max(peak, 1e-5f)));
 }
 
-// Physical linear alpha-matting foreground contamination estimator:
-// Any translucent fur/hair card, foreground DoF bokeh, TAA blend, transparent glass, or additive bloom
-// satisfies: c = alpha * fgCol + (1 - alpha) * bgCol.
-// Returns [0..1] contamination confidence while rejecting unrelated real background colors via
-// perpendicular distance from the (bgCol -> fgCol) color line segment.
 float ComputeAlphaContamination(float3 c, float3 fgCol, float3 bgCol)
 {
     float3 d = fgCol - bgCol;
@@ -151,13 +129,6 @@ float ComputeAlphaContamination(float3 c, float3 fgCol, float3 bgCol)
     float perpConf = saturate(1.0f - perp / maxPerp);
     return saturate(smoothstep(0.06f, 0.24f, alphaHat) * (0.40f + 0.60f * perpConf));
 }
-
-// ============================================================================
-// Pass 1: Prepare Linearized Depth + Disparity + HUD Mask + 2D & Color-Guided Anti-Halo Dilation
-// ============================================================================
-// Inputs: t0 = raw hardware depth buffer (Texture2D<float>)
-//         t1 = source game color (Texture2D<float4>) for alpha-matting fur/hair/glass snapping
-// Output: u0 = RWTexture2D<float4> (x = disparityPx, y = linearDepth01, z = hudMask, w = rawEdgeStrength)
 
 Texture2D<float>    gRawDepthTex   : register(t0);
 Texture2D<float4>   gPrepColorTex  : register(t1);
@@ -209,7 +180,6 @@ void CS_PrepareDepth(uint3 dtid : SV_DispatchThreadID)
 
     if (gHasValidDepth == 0u)
     {
-        // Graceful fallback when no depth buffer is bound yet (e.g. loading screen / 2D menu)
         gPrepDepthOut[dtid.xy] = float4(0.0f, gConvergence, 1.0f, 0.0f);
         return;
     }
@@ -219,7 +189,6 @@ void CS_PrepareDepth(uint3 dtid : SV_DispatchThreadID)
     float rawCenter = SampleRawDepthUV(uv);
     float linCenter = LinearizeDepth(rawCenter);
 
-    // Detect 2D HUD / near-plane overlays (exact near-clip or clear-plane HUD writes)
     float hudMask = 0.0f;
     if (gHudProtection != 0u)
     {
@@ -232,8 +201,6 @@ void CS_PrepareDepth(uint3 dtid : SV_DispatchThreadID)
         }
     }
 
-    // Step 1A: 2D circular/octagonal foreground dilation to eliminate TAA/MSAA/jitter halos
-    // along BOTH vertical silhouettes AND horizontal/diagonal curves (e.g. mushroom rims, shoulders).
     float minLinDepth = linCenter;
     float maxLinDepth = linCenter;
     int radius = clamp(gEdgeDilationPx, 0, 4);
@@ -260,15 +227,10 @@ void CS_PrepareDepth(uint3 dtid : SV_DispatchThreadID)
 
     if (hudMask < 0.5f && edgeSpan > gDepthEdgeThreshold && (linCenter - minLinDepth) > 0.04f)
     {
-        // Hard-snap 2D TAA boundary fringe cleanly to foreground depth (NEVER lerp halfway,
-        // which would create a fake intermediate ramp that stretches foreground pixels across gaps!)
         effectiveLin = minLinDepth;
         snapped = true;
     }
 
-    // Step 1B: Color-guided alpha-matting foreground snapping for dense translucent fur / hair / glass
-    // extending 3..9 px outside the opaque hardware depth buffer.
-    // Early-outs in <= 10 L1-cached depth loads for 96%+ of pixels (zero color texture reads!).
     if (!snapped && hudMask < 0.5f && gEdgeDilationPx > 0)
     {
         int2 bestOff = int2(0, 0);
@@ -285,13 +247,12 @@ void CS_PrepareDepth(uint3 dtid : SV_DispatchThreadID)
                 bestOff = off;
                 nearFgLin = pLin;
                 foundNearCliff = true;
-                break; // Probes are ordered near-to-far so first hit is the closest foreground silhouette
+                break;
             }
         }
 
         if (foundNearCliff)
         {
-            // Direction from current pixel toward foreground cliff, and opposite direction into clean background
             float2 dirToFg = normalize(float2(bestOff));
             float2 fgUv    = uv + (float2(bestOff) + dirToFg * 2.5f) * invSize;
             float2 midUv   = uv + (float2(bestOff) * 0.5f) * invSize;
@@ -302,7 +263,6 @@ void CS_PrepareDepth(uint3 dtid : SV_DispatchThreadID)
             float bgLin1     = LinearizeDepth(SampleRawDepthUV(bgUv1));
             float bgLin2     = LinearizeDepth(SampleRawDepthUV(bgUv2));
 
-            // Verify bg reference actually lies on the same background layer (not another foreground object)
             bool bg1Ok = (bgLin1 >= linCenter - 0.06f);
             bool bg2Ok = (bgLin2 >= linCenter - 0.06f);
             if ((fgCheckLin <= nearFgLin + 0.05f) && (bg1Ok || bg2Ok))
@@ -326,9 +286,6 @@ void CS_PrepareDepth(uint3 dtid : SV_DispatchThreadID)
                     float aMid  = dot(vMid, d) / d2;
                     float pMid  = length(vMid - aMid * d);
 
-                    // Require BOTH current pixel (dense >=62% FG opacity) AND midpoint toward foreground
-                    // cliff to match foreground color (moves solid fur/glass with FG without dragging
-                    // semi-transparent background tint onto FG, and never snaps disconnected BG objects!)
                     if (aCur > 0.62f && aCur < 1.25f && pCur < 0.14f &&
                         aMid > 0.40f && aMid < 1.30f && pMid < 0.18f)
                     {
@@ -344,8 +301,6 @@ void CS_PrepareDepth(uint3 dtid : SV_DispatchThreadID)
         ? (gHudParallaxOffset * float(gOutSize.x) * 0.01f)
         : ComputeDisparityPx(effectiveLin, float(gOutSize.x));
 
-    // Floating Stereo Window border feathering: smoothly taper disparity to 0 at the outermost
-    // 3.2% left/right frame edges so edge HUD icons and borders never clip or smear.
     float edgeMargin = min(uv.x, 1.0f - uv.x);
     float edgeFade = smoothstep(0.0f, 0.032f, edgeMargin);
     dispPx *= edgeFade;
@@ -353,24 +308,89 @@ void CS_PrepareDepth(uint3 dtid : SV_DispatchThreadID)
     gPrepDepthOut[dtid.xy] = float4(dispPx, effectiveLin, hudMask, saturate(edgeSpan * 4.0f));
 }
 
-// ============================================================================
-// Pass 2: Bidirectional Parallax-Occlusion Stereo Synthesis (LDS-Cached Dual-Eye)
-// ============================================================================
-// Inputs:  t0 = source game color (Texture2D<float4>)
-//          t1 = prepared depth/disparity (Texture2D<float4>)
-// Outputs: u0 = raw left eye (RGBA: rgb=color, a=packedWarpedDepth [0=hole, 0.10..1.00=valid])
-//          u1 = raw right eye (RGBA: rgb=color, a=packedWarpedDepth [0=hole, 0.10..1.00=valid])
-
 Texture2D<float4>   gSourceColorTex : register(t0);
 Texture2D<float4>   gPrepDepthTex   : register(t1);
 
 RWTexture2D<float4> gRawLeftOut     : register(u0);
 RWTexture2D<float4> gRawRightOut    : register(u1);
 
-// 64 threads per scanline tile + max 96 px halo on each side = 256 elements (4 KB LDS).
-// Reduces global gPrepDepthTex reads by ~60x and fuses Left + Right eye epipolar search
-// into a single on-chip SRAM pass (~4-5x faster at native 4K!).
 groupshared float4 sPrepTile[256];
+
+void UpdateEyeHit(
+    float targetX,
+    int xs,
+    float prevP,
+    float nextP,
+    float prevDepth,
+    float nextDepth,
+    bool depthCont,
+    float maxContSpan,
+    bool prevCloser,
+    inout bool foundHit,
+    inout float bestDepth,
+    inout float bestSrcX)
+{
+    float span = nextP - prevP;
+    if (depthCont && span > 0.0f && span <= maxContSpan)
+    {
+        if (targetX >= prevP - 0.002f && targetX <= nextP + 0.002f)
+        {
+            float t = (span > 1e-4f) ? saturate((targetX - prevP) / span) : 0.5f;
+            float segDepth = lerp(prevDepth, nextDepth, t);
+            if (!foundHit || segDepth < bestDepth)
+            {
+                foundHit  = true;
+                bestDepth = segDepth;
+                bestSrcX  = float(xs) + t;
+            }
+        }
+    }
+    else if (!depthCont || span > maxContSpan || span <= 0.0f)
+    {
+        if (prevCloser)
+        {
+            if (abs(prevP - targetX) <= 0.55f && (!foundHit || prevDepth < bestDepth))
+            {
+                foundHit  = true;
+                bestDepth = prevDepth;
+                bestSrcX  = float(xs);
+            }
+        }
+        else
+        {
+            if (abs(nextP - targetX) <= 0.55f && (!foundHit || nextDepth < bestDepth))
+            {
+                foundHit  = true;
+                bestDepth = nextDepth;
+                bestSrcX  = float(xs + 1);
+            }
+        }
+    }
+}
+
+float4 SampleWarpedEye(
+    bool foundHit,
+    float bestDepth,
+    float bestSrcX,
+    float bgSrcX,
+    int y,
+    float heightF,
+    float invW,
+    float invH,
+    float uvY,
+    float headShiftY)
+{
+    if (foundHit)
+    {
+        float bestSrcY = clamp(float(y) + headShiftY * (1.0f - bestDepth) * 0.15f, 0.0f, heightF - 1.0f);
+        float2 eyeUv = float2((bestSrcX + 0.5f) * invW, (bestSrcY + 0.5f) * invH);
+        float3 col = SoftTonemapSDR(gSourceColorTex.SampleLevel(gLinearClamp, eyeUv, 0).rgb);
+        return float4(col, 0.10f + 0.90f * saturate(bestDepth));
+    }
+    float2 bgUv = float2((bgSrcX + 0.5f) * invW, uvY);
+    float3 bgCol = SoftTonemapSDR(gSourceColorTex.SampleLevel(gLinearClamp, bgUv, 0).rgb);
+    return float4(bgCol, 0.0f);
+}
 
 [numthreads(64, 1, 1)]
 void CS_StereoSynthesize(
@@ -392,10 +412,9 @@ void CS_StereoSynthesize(
 
     int groupBaseX  = int(gid.x) * 64;
     int tileOriginX = groupBaseX - searchRadius;
-    int tileCount   = 64 + 2 * searchRadius; // <= 256
+    int tileCount   = 64 + 2 * searchRadius;
     int safeY       = min(y, outH - 1);
 
-    // Cooperatively load the scanline tile + halos into on-chip LDS once for all 64 threads
     [loop]
     for (int i = int(gtid.x); i < tileCount; i += 64)
     {
@@ -411,7 +430,6 @@ void CS_StereoSynthesize(
     float2 uv     = (float2(dtid.xy) + 0.5f) * float2(invW, invH);
     float4 centerInfo = sPrepTile[int(gtid.x) + searchRadius];
 
-    // HUD protection: keep 2D UI crisp at convergence plane
     if (centerInfo.z > 0.5f || gHasValidDepth == 0u)
     {
         float hudUvL = saturate(uv.x - centerInfo.x * invW);
@@ -423,7 +441,6 @@ void CS_StereoSynthesize(
         return;
     }
 
-    // Micro-head-parallax shift (subtle window-parallax response to headset translation)
     float headShiftX = clamp(gHeadOffsetX, -0.15f, 0.15f) * gMicroParallaxStrength * 60.0f;
     float headShiftY = clamp(gHeadOffsetY, -0.10f, 0.10f) * gMicroParallaxStrength * 40.0f;
 
@@ -432,7 +449,6 @@ void CS_StereoSynthesize(
 
     float targetX = float(outCoord.x);
 
-    // Left eye state (eyeSign = -1, bgPreferDir = -1)
     float bestDepthL = 10.0f;
     float bestSrcXL  = targetX;
     bool  foundHitL  = false;
@@ -440,7 +456,6 @@ void CS_StereoSynthesize(
     float bgSrcXL    = targetX;
     bool  hasBgSeedL = false;
 
-    // Right eye state (eyeSign = +1, bgPreferDir = +1)
     float bestDepthR = 10.0f;
     float bestSrcXR  = targetX;
     bool  foundHitR  = false;
@@ -454,7 +469,6 @@ void CS_StereoSynthesize(
     float  prevPL   = float(xMin) - prevInfo.x + prevHead;
     float  prevPR   = float(xMin) + prevInfo.x + prevHead;
 
-    // Fused single-pass epipolar segment-crossing search for BOTH eyes from on-chip LDS!
     [loop]
     for (int xs = xMin; xs <= xMax; ++xs)
     {
@@ -464,7 +478,6 @@ void CS_StereoSynthesize(
         float  nextPL   = float(xs + 1) - nextInfo.x + nextHead;
         float  nextPR   = float(xs + 1) + nextInfo.x + nextHead;
 
-        // Track clean non-edge background-side fallback seeds for both eyes
         if (prevInfo.z < 0.5f)
         {
             float dx = float(xs) - targetX;
@@ -492,133 +505,24 @@ void CS_StereoSynthesize(
         float maxContSpan = (depthDiff < 0.025f) ? 3.75f : 2.25f;
         bool prevCloser = (prevInfo.y <= nextInfo.y);
 
-        // --- LEFT EYE (eyeSign = -1) ---
-        float spanL = nextPL - prevPL;
-        if (depthCont && spanL > 0.0f && spanL <= maxContSpan)
-        {
-            if (targetX >= prevPL - 0.002f && targetX <= nextPL + 0.002f)
-            {
-                float t = (spanL > 1e-4f) ? saturate((targetX - prevPL) / spanL) : 0.5f;
-                float segDepth = lerp(prevInfo.y, nextInfo.y, t);
-                if (!foundHitL || segDepth < bestDepthL)
-                {
-                    foundHitL  = true;
-                    bestDepthL = segDepth;
-                    bestSrcXL  = float(xs) + t;
-                }
-            }
-        }
-        else if (!depthCont || spanL > maxContSpan || spanL <= 0.0f)
-        {
-            // Discontinuity cliff: ONLY point-splat the FOREGROUND (closer) pixel!
-            if (prevCloser)
-            {
-                if (abs(prevPL - targetX) <= 0.55f && (!foundHitL || prevInfo.y < bestDepthL))
-                {
-                    foundHitL  = true;
-                    bestDepthL = prevInfo.y;
-                    bestSrcXL  = float(xs);
-                }
-            }
-            else
-            {
-                if (abs(nextPL - targetX) <= 0.55f && (!foundHitL || nextInfo.y < bestDepthL))
-                {
-                    foundHitL  = true;
-                    bestDepthL = nextInfo.y;
-                    bestSrcXL  = float(xs + 1);
-                }
-            }
-        }
-
-        // --- RIGHT EYE (eyeSign = +1) ---
-        float spanR = nextPR - prevPR;
-        if (depthCont && spanR > 0.0f && spanR <= maxContSpan)
-        {
-            if (targetX >= prevPR - 0.002f && targetX <= nextPR + 0.002f)
-            {
-                float t = (spanR > 1e-4f) ? saturate((targetX - prevPR) / spanR) : 0.5f;
-                float segDepth = lerp(prevInfo.y, nextInfo.y, t);
-                if (!foundHitR || segDepth < bestDepthR)
-                {
-                    foundHitR  = true;
-                    bestDepthR = segDepth;
-                    bestSrcXR  = float(xs) + t;
-                }
-            }
-        }
-        else if (!depthCont || spanR > maxContSpan || spanR <= 0.0f)
-        {
-            if (prevCloser)
-            {
-                if (abs(prevPR - targetX) <= 0.55f && (!foundHitR || prevInfo.y < bestDepthR))
-                {
-                    foundHitR  = true;
-                    bestDepthR = prevInfo.y;
-                    bestSrcXR  = float(xs);
-                }
-            }
-            else
-            {
-                if (abs(nextPR - targetX) <= 0.55f && (!foundHitR || nextInfo.y < bestDepthR))
-                {
-                    foundHitR  = true;
-                    bestDepthR = nextInfo.y;
-                    bestSrcXR  = float(xs + 1);
-                }
-            }
-        }
+        UpdateEyeHit(targetX, xs, prevPL, nextPL, prevInfo.y, nextInfo.y,
+                     depthCont, maxContSpan, prevCloser,
+                     foundHitL, bestDepthL, bestSrcXL);
+        UpdateEyeHit(targetX, xs, prevPR, nextPR, prevInfo.y, nextInfo.y,
+                     depthCont, maxContSpan, prevCloser,
+                     foundHitR, bestDepthR, bestSrcXR);
 
         prevInfo = nextInfo;
         prevPL   = nextPL;
         prevPR   = nextPR;
     }
 
-    // Write Left Eye
-    if (foundHitL)
-    {
-        float bestSrcYL = clamp(float(y) + headShiftY * (1.0f - bestDepthL) * 0.15f, 0.0f, heightF - 1.0f);
-        float2 uvL = float2((bestSrcXL + 0.5f) * invW, (bestSrcYL + 0.5f) * invH);
-        float3 colL = SoftTonemapSDR(gSourceColorTex.SampleLevel(gLinearClamp, uvL, 0).rgb);
-        gRawLeftOut[outCoord] = float4(colL, 0.10f + 0.90f * saturate(bestDepthL));
-    }
-    else
-    {
-        float2 bgUvL = float2((bgSrcXL + 0.5f) * invW, uv.y);
-        float3 bgColL = SoftTonemapSDR(gSourceColorTex.SampleLevel(gLinearClamp, bgUvL, 0).rgb);
-        gRawLeftOut[outCoord] = float4(bgColL, 0.0f);
-    }
-
-    // Write Right Eye
-    if (foundHitR)
-    {
-        float bestSrcYR = clamp(float(y) + headShiftY * (1.0f - bestDepthR) * 0.15f, 0.0f, heightF - 1.0f);
-        float2 uvR = float2((bestSrcXR + 0.5f) * invW, (bestSrcYR + 0.5f) * invH);
-        float3 colR = SoftTonemapSDR(gSourceColorTex.SampleLevel(gLinearClamp, uvR, 0).rgb);
-        gRawRightOut[outCoord] = float4(colR, 0.10f + 0.90f * saturate(bestDepthR));
-    }
-    else
-    {
-        float2 bgUvR = float2((bgSrcXR + 0.5f) * invW, uv.y);
-        float3 bgColR = SoftTonemapSDR(gSourceColorTex.SampleLevel(gLinearClamp, bgUvR, 0).rgb);
-        gRawRightOut[outCoord] = float4(bgColR, 0.0f);
-    }
+    gRawLeftOut[outCoord]  = SampleWarpedEye(foundHitL, bestDepthL, bestSrcXL, bgSrcXL, y, heightF, invW, invH, uv.y, headShiftY);
+    gRawRightOut[outCoord] = SampleWarpedEye(foundHitR, bestDepthR, bestSrcXR, bgSrcXR, y, heightF, invW, invH, uv.y, headShiftY);
 }
-
-// ============================================================================
-// Pass 3: Alpha-Matting Fringe Decontamination + 2D Zero-Comb Epipolar Inpainting
-// ============================================================================
-// Inputs:  t0 = raw left eye
-//          t1 = raw right eye
-//          t2 = prepared depth/disparity
-//          t3 = previous frame final left eye (history)
-//          t4 = previous frame final right eye (history)
-// Outputs: u0 = final left eye (Shared Zero-Copy Texture)
-//          u1 = final right eye (Shared Zero-Copy Texture)
 
 Texture2D<float4>   gInRawLeft     : register(t0);
 Texture2D<float4>   gInRawRight    : register(t1);
-Texture2D<float4>   gInPrepDepth   : register(t2);
 Texture2D<float4>   gPrevLeft      : register(t3);
 Texture2D<float4>   gPrevRight     : register(t4);
 
@@ -628,238 +532,207 @@ RWTexture2D<float4> gFinalRightOut : register(u1);
 static const int kHoleNearProbes[5] = { 1, 3, 6, 10, 14 };
 static const int kPatchDx[3]        = { 0, 3, 7 };
 
-float3 InpaintEyePixel(
+int FindStepByAlphaThreshold(
     Texture2D<float4> rawEye,
-    Texture2D<float4> prevEye,
     int2 coord,
-    float eyeSign)
+    int dir,
+    int2 maxCoord,
+    int coarseStart,
+    int coarseEnd,
+    int refineFloor,
+    float minAlpha)
 {
-    float4 center = rawEye.Load(int3(coord, 0));
-    if (gInpaintStrength <= 0.001f)
+    int coarseHit = 0;
+    [loop]
+    for (int s = coarseStart; s <= coarseEnd; s += 4)
+    {
+        int2 pc = clamp(coord + int2(s * dir, 0), int2(0, 0), maxCoord);
+        if (rawEye.Load(int3(pc, 0)).a >= minAlpha)
+        {
+            coarseHit = s;
+            break;
+        }
+    }
+    if (coarseHit == 0)
+    {
+        return 0;
+    }
+
+    int refined = coarseHit;
+    int refineStart = max(refineFloor, coarseHit - 3);
+    [loop]
+    for (int s = refineStart; s <= coarseHit; ++s)
+    {
+        int2 pc = clamp(coord + int2(s * dir, 0), int2(0, 0), maxCoord);
+        if (rawEye.Load(int3(pc, 0)).a >= minAlpha)
+        {
+            refined = s;
+            break;
+        }
+    }
+    return refined;
+}
+
+float3 DecontaminateEdgeFringe(
+    Texture2D<float4> rawEye,
+    int2 coord,
+    float4 center,
+    int bgDir,
+    int2 maxCoord)
+{
+    int hitDist = 0;
+    [unroll]
+    for (int p = 0; p < 5; ++p)
+    {
+        int d = kHoleNearProbes[p];
+        int2 pc = clamp(coord - int2(d * bgDir, 0), int2(0, 0), maxCoord);
+        if (rawEye.Load(int3(pc, 0)).a < 0.05f)
+        {
+            hitDist = d;
+            break;
+        }
+    }
+    if (hitDist == 0)
     {
         return center.rgb;
     }
 
-    // Left eye (eyeSign < 0): disocclusion hole opens LEFT of foreground -> background is in direction -1.
-    // Right eye (eyeSign > 0): disocclusion hole opens RIGHT of foreground -> background is in direction +1.
-    int  bgDir    = (eyeSign < 0.0f) ? -1 : 1;
-    int2 maxCoord = int2(gOutSize) - int2(1, 1);
-
-    // ========================================================================
-    // PATH 1: Valid warped pixel (center.a >= 0.05) -> Background-Edge Fringe Decontamination
-    // ========================================================================
-    // Translucent fur tips, foreground DoF bokeh, transparent glass slivers, and post-process bloom
-    // do not write to the hardware opaque Z-buffer, so they warp with background depth and land
-    // strictly inside the 1..14 px strip touching the background rim of a disocclusion hole.
-    if (center.a >= 0.05f)
-    {
-        // Fast O(1) guard: 98%+ of pixels have no hole within 14 px in direction -bgDir
-        // and immediately return 100% untouched native-4K pixels!
-        int hitDist = 0;
-        [unroll]
-        for (int p = 0; p < 5; ++p)
-        {
-            int d = kHoleNearProbes[p];
-            int2 pc = clamp(coord - int2(d * bgDir, 0), int2(0, 0), maxCoord);
-            if (rawEye.Load(int3(pc, 0)).a < 0.05f)
-            {
-                hitDist = d;
-                break;
-            }
-        }
-        if (hitDist == 0)
-        {
-            return center.rgb;
-        }
-
-        // Refine exact distance to the hole edge (1..14 px)
-        int distToHole = hitDist;
-        int refineStart = max(1, hitDist - 3);
-        [loop]
-        for (int d = refineStart; d <= hitDist; ++d)
-        {
-            int2 pc = clamp(coord - int2(d * bgDir, 0), int2(0, 0), maxCoord);
-            if (rawEye.Load(int3(pc, 0)).a < 0.05f)
-            {
-                distToHole = d;
-                break;
-            }
-        }
-
-        // March across the hole in -bgDir (coarse 4 -> refine 1) to find the foreground occluder
-        int holeEnd = 0;
-        [loop]
-        for (int s = distToHole + 1; s <= distToHole + 112; s += 4)
-        {
-            int2 pc = clamp(coord - int2(s * bgDir, 0), int2(0, 0), maxCoord);
-            if (rawEye.Load(int3(pc, 0)).a >= 0.05f)
-            {
-                holeEnd = s;
-                break;
-            }
-        }
-        if (holeEnd == 0)
-        {
-            return center.rgb;
-        }
-
-        int fgStep = holeEnd;
-        int fgRefineStart = max(distToHole + 1, holeEnd - 3);
-        [loop]
-        for (int s = fgRefineStart; s <= holeEnd; ++s)
-        {
-            int2 pc = clamp(coord - int2(s * bgDir, 0), int2(0, 0), maxCoord);
-            if (rawEye.Load(int3(pc, 0)).a >= 0.05f)
-            {
-                fgStep = s;
-                break;
-            }
-        }
-
-        int holeWidth = fgStep - distToHole;
-        float4 fgEdgePx = rawEye.Load(int3(clamp(coord - int2(fgStep * bgDir, 0), int2(0, 0), maxCoord), 0));
-        float4 fgInner  = rawEye.Load(int3(clamp(coord - int2((fgStep + 2) * bgDir, 0), int2(0, 0), maxCoord), 0));
-        // For thin foreground silhouettes (2..5 px wide), fgStep+2 may step past into sky behind; pick closer valid pixel!
-        float4 fgNear = (fgInner.a >= 0.05f && fgInner.a <= fgEdgePx.a + 0.04f) ? fgInner : fgEdgePx;
-        float4 fgDeep = rawEye.Load(int3(clamp(coord - int2((fgStep + 5) * bgDir, 0), int2(0, 0), maxCoord), 0));
-
-        // Only decontaminate pixels on the deeper (background) side of a real disocclusion hole (width >= 3 px)
-        if (holeWidth < 3 || fgNear.a < 0.05f || center.a <= fgNear.a + 0.04f)
-        {
-            return center.rgb;
-        }
-
-        // Sample clean background reference outside the max 15-px fur/DoF/bloom halo
-        int bgRefBase = max(16 - distToHole, 4);
-        float bgDepthFloor = max(0.05f, center.a - 0.06f);
-        float3 refAccum = float3(0.0f, 0.0f, 0.0f);
-        float  refW     = 0.0f;
-
-        [unroll]
-        for (int ry = -2; ry <= 2; ++ry)
-        {
-            [unroll]
-            for (int rx = 0; rx < 2; ++rx)
-            {
-                int2 rc = clamp(coord + int2((bgRefBase + rx * 5) * bgDir, ry * 2), int2(0, 0), maxCoord);
-                float4 s = rawEye.Load(int3(rc, 0));
-                if (s.a >= bgDepthFloor)
-                {
-                    float w = (ry == 0) ? 1.5f : 1.0f;
-                    refAccum += s.rgb * w;
-                    refW     += w;
-                }
-            }
-        }
-
-        // Fallback for narrow background gaps where +16 px hits another foreground object
-        if (refW < 1e-4f)
-        {
-            int fallbackBase = max(6 - distToHole, 2);
-            [unroll]
-            for (int ry = -2; ry <= 2; ++ry)
-            {
-                int2 rc = clamp(coord + int2(fallbackBase * bgDir, ry * 2), int2(0, 0), maxCoord);
-                float4 s = rawEye.Load(int3(rc, 0));
-                if (s.a >= bgDepthFloor)
-                {
-                    refAccum += s.rgb;
-                    refW     += 1.0f;
-                }
-            }
-        }
-        if (refW < 1e-4f)
-        {
-            return center.rgb;
-        }
-        float3 cleanBg = refAccum / refW;
-
-        // Detect detached foreground fur/bloom/DoF/glass contamination against both rim & interior foreground colors
-        float contam = ComputeAlphaContamination(center.rgb, fgNear.rgb, cleanBg);
-        if (fgDeep.a >= 0.05f && fgDeep.a < center.a - 0.04f)
-        {
-            contam = max(contam, ComputeAlphaContamination(center.rgb, fgDeep.rgb, cleanBg));
-        }
-
-        // For hard opaque edges (no wide fur), prefer a closer background reference (+5..7 px past hole)
-        // when it is uncontaminated so sharp background details 8..15 px away stay 100% crisp!
-        float3 replaceBg = cleanBg;
-        if (distToHole <= 5)
-        {
-            int nearBase = max(6 - distToHole, 2);
-            int2 nc = clamp(coord + int2(nearBase * bgDir, 0), int2(0, 0), maxCoord);
-            float4 ns = rawEye.Load(int3(nc, 0));
-            if (ns.a >= bgDepthFloor)
-            {
-                float nearContam = ComputeAlphaContamination(ns.rgb, fgNear.rgb, cleanBg);
-                if (fgDeep.a >= 0.05f && fgDeep.a < center.a - 0.04f)
-                {
-                    nearContam = max(nearContam, ComputeAlphaContamination(ns.rgb, fgDeep.rgb, cleanBg));
-                }
-                if (nearContam < 0.10f)
-                {
-                    replaceBg = ns.rgb;
-                    contam = max(contam, ComputeAlphaContamination(center.rgb, fgNear.rgb, replaceBg));
-                }
-            }
-        }
-
-        float spatialWeight = smoothstep(15.0f, 4.0f, float(distToHole));
-        float cleanMix = contam * spatialWeight;
-
-        // Also smoothly clean the innermost 1..4 px TAA/moving-cloth/bloom seam directly touching a hole
-        if (distToHole <= 4)
-        {
-            float distBg = length(center.rgb - replaceBg);
-            float seamFade = (5.0f - float(distToHole)) * 0.20f; // 0.80, 0.60, 0.40, 0.20
-            cleanMix = max(cleanMix, seamFade * smoothstep(0.03f, 0.12f, distBg));
-        }
-
-        if (cleanMix <= 0.005f)
-        {
-            return center.rgb;
-        }
-
-        float effStrength = saturate(gInpaintStrength / 0.95f);
-        return lerp(center.rgb, replaceBg, saturate(cleanMix * effStrength));
-    }
-
-    // ========================================================================
-    // PATH 2: Disocclusion Hole (center.a < 0.05) -> Multi-Layer Aware 112-px 2D Zero-Comb Fill
-    // ========================================================================
-
-    // Step 2A: Locate the foreground occluder on the -bgDir side FIRST so we know its exact depth
-    // (prevents over-scanning past a midground body/leg behind flowing cloth to distant sky!)
-    // and its exact rim/interior colors for fringe rejection!
-    int fgFound = 0;
+    int distToHole = hitDist;
+    int refineStart = max(1, hitDist - 3);
     [loop]
-    for (int stepF = 2; stepF <= 112; stepF += 4)
+    for (int d = refineStart; d <= hitDist; ++d)
     {
-        int2 fc = clamp(coord - int2(stepF * bgDir, 0), int2(0, 0), maxCoord);
-        if (rawEye.Load(int3(fc, 0)).a >= 0.05f)
+        int2 pc = clamp(coord - int2(d * bgDir, 0), int2(0, 0), maxCoord);
+        if (rawEye.Load(int3(pc, 0)).a < 0.05f)
         {
-            fgFound = stepF;
+            distToHole = d;
             break;
         }
     }
+
+    int fgStep = FindStepByAlphaThreshold(
+        rawEye, coord, -bgDir, maxCoord,
+        distToHole + 1, distToHole + 112, distToHole + 1, 0.05f);
+    if (fgStep == 0)
+    {
+        return center.rgb;
+    }
+
+    int holeWidth = fgStep - distToHole;
+    float4 fgEdgePx = rawEye.Load(int3(clamp(coord - int2(fgStep * bgDir, 0), int2(0, 0), maxCoord), 0));
+    float4 fgInner  = rawEye.Load(int3(clamp(coord - int2((fgStep + 2) * bgDir, 0), int2(0, 0), maxCoord), 0));
+    float4 fgNear = (fgInner.a >= 0.05f && fgInner.a <= fgEdgePx.a + 0.04f) ? fgInner : fgEdgePx;
+    float4 fgDeep = rawEye.Load(int3(clamp(coord - int2((fgStep + 5) * bgDir, 0), int2(0, 0), maxCoord), 0));
+
+    if (holeWidth < 3 || fgNear.a < 0.05f || center.a <= fgNear.a + 0.04f)
+    {
+        return center.rgb;
+    }
+
+    int bgRefBase = max(16 - distToHole, 4);
+    float bgDepthFloor = max(0.05f, center.a - 0.06f);
+    float3 refAccum = float3(0.0f, 0.0f, 0.0f);
+    float  refW     = 0.0f;
+
+    [unroll]
+    for (int ry = -2; ry <= 2; ++ry)
+    {
+        [unroll]
+        for (int rx = 0; rx < 2; ++rx)
+        {
+            int2 rc = clamp(coord + int2((bgRefBase + rx * 5) * bgDir, ry * 2), int2(0, 0), maxCoord);
+            float4 s = rawEye.Load(int3(rc, 0));
+            if (s.a >= bgDepthFloor)
+            {
+                float w = (ry == 0) ? 1.5f : 1.0f;
+                refAccum += s.rgb * w;
+                refW     += w;
+            }
+        }
+    }
+
+    if (refW < 1e-4f)
+    {
+        int fallbackBase = max(6 - distToHole, 2);
+        [unroll]
+        for (int ry = -2; ry <= 2; ++ry)
+        {
+            int2 rc = clamp(coord + int2(fallbackBase * bgDir, ry * 2), int2(0, 0), maxCoord);
+            float4 s = rawEye.Load(int3(rc, 0));
+            if (s.a >= bgDepthFloor)
+            {
+                refAccum += s.rgb;
+                refW     += 1.0f;
+            }
+        }
+    }
+    if (refW < 1e-4f)
+    {
+        return center.rgb;
+    }
+    float3 cleanBg = refAccum / refW;
+
+    float contam = ComputeAlphaContamination(center.rgb, fgNear.rgb, cleanBg);
+    if (fgDeep.a >= 0.05f && fgDeep.a < center.a - 0.04f)
+    {
+        contam = max(contam, ComputeAlphaContamination(center.rgb, fgDeep.rgb, cleanBg));
+    }
+
+    float3 replaceBg = cleanBg;
+    if (distToHole <= 5)
+    {
+        int nearBase = max(6 - distToHole, 2);
+        int2 nc = clamp(coord + int2(nearBase * bgDir, 0), int2(0, 0), maxCoord);
+        float4 ns = rawEye.Load(int3(nc, 0));
+        if (ns.a >= bgDepthFloor)
+        {
+            float nearContam = ComputeAlphaContamination(ns.rgb, fgNear.rgb, cleanBg);
+            if (fgDeep.a >= 0.05f && fgDeep.a < center.a - 0.04f)
+            {
+                nearContam = max(nearContam, ComputeAlphaContamination(ns.rgb, fgDeep.rgb, cleanBg));
+            }
+            if (nearContam < 0.10f)
+            {
+                replaceBg = ns.rgb;
+                contam = max(contam, ComputeAlphaContamination(center.rgb, fgNear.rgb, replaceBg));
+            }
+        }
+    }
+
+    float spatialWeight = smoothstep(15.0f, 4.0f, float(distToHole));
+    float cleanMix = contam * spatialWeight;
+
+    if (distToHole <= 4)
+    {
+        float distBg = length(center.rgb - replaceBg);
+        float seamFade = (5.0f - float(distToHole)) * 0.20f;
+        cleanMix = max(cleanMix, seamFade * smoothstep(0.03f, 0.12f, distBg));
+    }
+
+    if (cleanMix <= 0.005f)
+    {
+        return center.rgb;
+    }
+
+    float effStrength = saturate(gInpaintStrength / 0.95f);
+    return lerp(center.rgb, replaceBg, saturate(cleanMix * effStrength));
+}
+
+float3 FillDisocclusionHole(
+    Texture2D<float4> rawEye,
+    Texture2D<float4> prevEye,
+    int2 coord,
+    float4 center,
+    int bgDir,
+    int2 maxCoord)
+{
+    int fgEdge = FindStepByAlphaThreshold(rawEye, coord, -bgDir, maxCoord, 2, 112, 1, 0.05f);
     float4 fgNear = float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 fgDeep = float4(0.0f, 0.0f, 0.0f, 0.0f);
     float  fgAlpha = 0.05f;
     bool   hasFgEdge = false;
-    if (fgFound > 0)
+    if (fgEdge > 0)
     {
-        int fgEdge = fgFound;
-        int fgStart = max(1, fgFound - 3);
-        [loop]
-        for (int sf = fgStart; sf <= fgFound; ++sf)
-        {
-            int2 fc = clamp(coord - int2(sf * bgDir, 0), int2(0, 0), maxCoord);
-            if (rawEye.Load(int3(fc, 0)).a >= 0.05f)
-            {
-                fgEdge = sf;
-                break;
-            }
-        }
         fgNear = rawEye.Load(int3(clamp(coord - int2((fgEdge + 2) * bgDir, 0), int2(0, 0), maxCoord), 0));
         fgDeep = rawEye.Load(int3(clamp(coord - int2((fgEdge + 5) * bgDir, 0), int2(0, 0), maxCoord), 0));
         if (fgNear.a >= 0.05f)
@@ -869,10 +742,6 @@ float3 InpaintEyePixel(
         }
     }
 
-    // Pass A: Multi-layer-aware search along +bgDir up to 112 px!
-    // Stop once we have walked 16 px into the FIRST continuous surface strictly deeper than fgAlpha
-    // (consecutive >= 2 coarse steps = 8 px wide), so flowing cloth / near objects over a midground
-    // body or wall fill from THAT actual occluded layer instead of teleporting far sky 80 px away!
     float minValidBgAlpha = hasFgEdge ? (fgAlpha + 0.03f) : 0.05f;
     float maxBgAlpha = 0.0f;
     int   bgRunCount = 0;
@@ -891,8 +760,6 @@ float3 InpaintEyePixel(
                 bgRunCount += 1;
                 if (bgRunCount == 2)
                 {
-                    // Confirmed a real continuous background layer (>= 8 px wide):
-                    // scan only 16 px further to settle its local depth without crossing into distant sky!
                     stopStep = min(112, step + 16);
                 }
             }
@@ -909,7 +776,6 @@ float3 InpaintEyePixel(
 
     if (maxBgAlpha < 0.05f)
     {
-        // Extreme screen-border fallback
         return center.rgb;
     }
 
@@ -917,37 +783,12 @@ float3 InpaintEyePixel(
     bool hasFg     = (hasFgEdge && fgNear.a < bgFloor - 0.03f);
     bool hasFgDeep = (hasFgEdge && fgDeep.a >= 0.05f && fgDeep.a < bgFloor - 0.03f);
 
-    // Pass B: Locate exact nearest background edge along +bgDir (coarse 4 -> refine 1)
-    int coarseEdge = 0;
-    [loop]
-    for (int s2 = 4; s2 <= 112; s2 += 4)
-    {
-        int2 nCoord = clamp(coord + int2(s2 * bgDir, 0), int2(0, 0), maxCoord);
-        if (rawEye.Load(int3(nCoord, 0)).a >= bgFloor)
-        {
-            coarseEdge = s2;
-            break;
-        }
-    }
-    if (coarseEdge == 0)
+    int edgeStep = FindStepByAlphaThreshold(rawEye, coord, bgDir, maxCoord, 4, 112, 1, bgFloor);
+    if (edgeStep == 0)
     {
         return center.rgb;
     }
 
-    int edgeStep = coarseEdge;
-    int edgeRefineStart = max(1, coarseEdge - 3);
-    [loop]
-    for (int s2 = edgeRefineStart; s2 <= coarseEdge; ++s2)
-    {
-        int2 nCoord = clamp(coord + int2(s2 * bgDir, 0), int2(0, 0), maxCoord);
-        if (rawEye.Load(int3(nCoord, 0)).a >= bgFloor)
-        {
-            edgeStep = s2;
-            break;
-        }
-    }
-
-    // Compute uncontaminated far-background anchor (+16..22 px past hole edge, 5-row vertical consensus)
     float3 farAccum = float3(0.0f, 0.0f, 0.0f);
     float  farW     = 0.0f;
     [unroll]
@@ -968,7 +809,6 @@ float3 InpaintEyePixel(
     }
     if (farW < 1e-4f)
     {
-        // Narrow background pocket fallback (+5..9 px)
         [unroll]
         for (int ry = -2; ry <= 2; ++ry)
         {
@@ -988,8 +828,6 @@ float3 InpaintEyePixel(
     bool   hasFarBg = (farW > 1e-4f);
     float3 farBgCol = hasFarBg ? (farAccum / farW) : center.rgb;
 
-    // Dynamically advance cleanStep past any detached fur / DoF / bloom fringe (3..15 px)
-    // Hard opaque edges stop immediately at +3 px; fluffy fur automatically skips out to +13..15 px!
     int cleanStep = edgeStep + 3;
     if (hasFarBg)
     {
@@ -1010,7 +848,6 @@ float3 InpaintEyePixel(
             if (hasFg)     contam = max(contam, ComputeAlphaContamination(s.rgb, fgNear.rgb, farBgCol));
             if (hasFgDeep) contam = max(contam, ComputeAlphaContamination(s.rgb, fgDeep.rgb, farBgCol));
 
-            // Also skip any sharp 1-px bright/dark halo outlier right next to the rim (extra <= 5)
             float edgeJump = (extra <= 5) ? length(s.rgb - farBgCol) : 0.0f;
             if (contam < 0.12f && edgeJump < 0.18f)
             {
@@ -1025,9 +862,6 @@ float3 InpaintEyePixel(
         }
     }
 
-    // Pass C: 2D Distance-Adaptive Vertical-Consensus + Outlier-Rejected 15-Tap Patch!
-    // Eliminates 100% of 1D horizontal comb/zebra stripes across wide close-up holes while keeping
-    // background transitions razor-sharp near narrow edges.
     int vStep = clamp(int(1.0f + float(edgeStep) * 0.075f), 1, 5);
     float3 accumCol = float3(0.0f, 0.0f, 0.0f);
     float  accumW   = 0.0f;
@@ -1064,7 +898,6 @@ float3 InpaintEyePixel(
 
     float3 spatialFill = (accumW > 1e-4f) ? (accumCol / accumW) : farBgCol;
 
-    // Optional luminance-guarded temporal history fill inside disocclusion gaps
     float3 inpainted = spatialFill;
     if (gHasHistory != 0u && gTemporalBlend > 0.001f)
     {
@@ -1075,9 +908,30 @@ float3 InpaintEyePixel(
         inpainted = lerp(spatialFill, hist, tWeight);
     }
 
-    // Zero ghost-leak at >= 0.95 strength (previously 0.92 leaked 8% of raw Pass 2 fallback!)
     float effStrength = saturate(gInpaintStrength / 0.95f);
     return lerp(center.rgb, inpainted, effStrength);
+}
+
+float3 InpaintEyePixel(
+    Texture2D<float4> rawEye,
+    Texture2D<float4> prevEye,
+    int2 coord,
+    float eyeSign)
+{
+    float4 center = rawEye.Load(int3(coord, 0));
+    if (gInpaintStrength <= 0.001f)
+    {
+        return center.rgb;
+    }
+
+    int  bgDir    = (eyeSign < 0.0f) ? -1 : 1;
+    int2 maxCoord = int2(gOutSize) - int2(1, 1);
+
+    if (center.a >= 0.05f)
+    {
+        return DecontaminateEdgeFringe(rawEye, coord, center, bgDir, maxCoord);
+    }
+    return FillDisocclusionHole(rawEye, prevEye, coord, center, bgDir, maxCoord);
 }
 
 [numthreads(8, 8, 1)]
@@ -1092,15 +946,6 @@ void CS_TemporalInpaint(uint3 dtid : SV_DispatchThreadID)
     gFinalLeftOut[dtid.xy]  = float4(leftRgb,  1.0f);
     gFinalRightOut[dtid.xy] = float4(rightRgb, 1.0f);
 }
-
-// ============================================================================
-// Pass 4 (Optional): Local Desktop Diagnostic Preview Blit
-// ============================================================================
-// Inputs:  t0 = final left eye
-//          t1 = final right eye
-//          t2 = prepared depth/disparity
-//          t3 = raw left eye (alpha = packedWarpedDepth)
-// Output:  u0 = desktop preview texture (backbuffer size)
 
 Texture2D<float4>   gPrevInLeft    : register(t0);
 Texture2D<float4>   gPrevInRight   : register(t1);
@@ -1119,7 +964,6 @@ void CS_DesktopPreview(uint3 dtid : SV_DispatchThreadID)
 
     if (gPreviewMode == 1u || gPreviewMode == 2u)
     {
-        // Side-by-Side (Full or Half SBS preview mapped to window)
         if (uv.x < 0.5f)
         {
             outRgb = gPrevInLeft.SampleLevel(gLinearClamp, float2(uv.x * 2.0f, uv.y), 0).rgb;
@@ -1131,14 +975,12 @@ void CS_DesktopPreview(uint3 dtid : SV_DispatchThreadID)
     }
     else if (gPreviewMode == 3u)
     {
-        // Red-Cyan Dubois-style Anaglyph for quick 2D screen stereo check
         float3 L = gPrevInLeft.SampleLevel(gLinearClamp, uv, 0).rgb;
         float3 R = gPrevInRight.SampleLevel(gLinearClamp, uv, 0).rgb;
         outRgb = float3(L.r, R.g, R.b);
     }
     else if (gPreviewMode == 4u)
     {
-        // Linearized Depth Map + green tint on HUD-protected pixels
         float4 d = gPrevInDepth.SampleLevel(gLinearClamp, uv, 0);
         float vis = pow(1.0f - saturate(d.y), 0.7f);
         outRgb = float3(vis, vis, vis);
@@ -1149,7 +991,6 @@ void CS_DesktopPreview(uint3 dtid : SV_DispatchThreadID)
     }
     else if (gPreviewMode == 5u)
     {
-        // Disocclusion Confidence Mask (red = disoccluded regions being inpainted)
         float4 rawL = gPrevInRawL.SampleLevel(gLinearClamp, uv, 0);
         float occ = (rawL.a < 0.05f) ? 1.0f : 0.0f;
         outRgb = lerp(rawL.rgb * 0.5f, float3(1.0f, 0.15f, 0.1f), occ);

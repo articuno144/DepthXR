@@ -343,7 +343,7 @@ public:
             ID3D11ShaderResourceView* srvs[5] = {
                 raw_left_srv_.Get(),
                 raw_right_srv_.Get(),
-                prep_depth_srv_.Get(),
+                nullptr,
                 shared_left_srv_[prev_slot].Get(),
                 shared_right_srv_[prev_slot].Get()
             };
