@@ -52,6 +52,26 @@ std::string xr_result_str(XrInstance inst, XrResult r) {
     return num;
 }
 
+// CopyResource only accepts a destination in the source's typeless family, so the swapchain
+// format has to come from the same family as the eye textures the add-on publishes.
+DXGI_FORMAT typeless_family(DXGI_FORMAT format) {
+    switch (format) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_UINT:
+    case DXGI_FORMAT_R8G8B8A8_SNORM:
+    case DXGI_FORMAT_R8G8B8A8_SINT:
+        return DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return DXGI_FORMAT_B8G8R8A8_TYPELESS;
+    default:
+        return format;
+    }
+}
+
 std::string adapter_name_for_luid(const LUID& luid) {
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
     if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
@@ -422,25 +442,40 @@ bool PicoSpaceProOpenXRBackend::initialize(
     }
 
     uint32_t fmt_count = 0;
-    xrEnumerateSwapchainFormats(xr_session_, 0, &fmt_count, nullptr);
+    r = xrEnumerateSwapchainFormats(xr_session_, 0, &fmt_count, nullptr);
     std::vector<int64_t> fmts(fmt_count);
-    if (fmt_count > 0) {
-        xrEnumerateSwapchainFormats(xr_session_, fmt_count, &fmt_count, fmts.data());
+    if (XR_SUCCEEDED(r) && fmt_count > 0) {
+        r = xrEnumerateSwapchainFormats(xr_session_, fmt_count, &fmt_count, fmts.data());
     }
+    if (XR_FAILED(r)) {
+        out_error = "xrEnumerateSwapchainFormats failed: " + xr_result_str(xr_instance_, r);
+        shutdown();
+        return false;
+    }
+    // The add-on always publishes R8G8B8A8_UNORM eye textures, and they reach the swapchain
+    // through a plain CopyResource, so only that family can receive them.
     const int64_t preferred[] = {
-        cfg_.enable_srgb_swapchain ? static_cast<int64_t>(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
-                                   : static_cast<int64_t>(DXGI_FORMAT_R8G8B8A8_UNORM),
-        static_cast<int64_t>(DXGI_FORMAT_R8G8B8A8_UNORM),
         static_cast<int64_t>(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
-        static_cast<int64_t>(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB),
-        static_cast<int64_t>(DXGI_FORMAT_B8G8R8A8_UNORM)
+        static_cast<int64_t>(DXGI_FORMAT_R8G8B8A8_UNORM)
     };
-    chosen_swapchain_format_ = fmts.empty() ? static_cast<int64_t>(DXGI_FORMAT_R8G8B8A8_UNORM) : fmts[0];
+    chosen_swapchain_format_ = 0;
     for (int64_t pref : preferred) {
         if (std::find(fmts.begin(), fmts.end(), pref) != fmts.end()) {
             chosen_swapchain_format_ = pref;
             break;
         }
+    }
+    if (chosen_swapchain_format_ == 0) {
+        std::string offered;
+        for (int64_t f : fmts) {
+            if (!offered.empty()) offered += ", ";
+            offered += std::to_string(f);
+        }
+        out_error = "Active OpenXR runtime offers no R8G8B8A8 swapchain format (offered DXGI formats: " +
+            (offered.empty() ? std::string("none") : offered) +
+            "), so the stereo eye textures cannot be copied into it.";
+        shutdown();
+        return false;
     }
 
     XrReferenceSpaceCreateInfo rsci{ XR_TYPE_REFERENCE_SPACE_CREATE_INFO };
@@ -574,7 +609,17 @@ void PicoSpaceProOpenXRBackend::poll_xr_events() {
     }
 }
 
-bool PicoSpaceProOpenXRBackend::ensure_swapchains(uint32_t width, uint32_t height, std::string& out_error) {
+bool PicoSpaceProOpenXRBackend::ensure_swapchains(uint32_t width, uint32_t height, uint32_t src_format, std::string& out_error) {
+    if (src_format != 0 &&
+        typeless_family(static_cast<DXGI_FORMAT>(src_format)) !=
+        typeless_family(static_cast<DXGI_FORMAT>(chosen_swapchain_format_)))
+    {
+        out_error = "Game eye textures are DXGI format " + std::to_string(src_format) +
+            " but the OpenXR swapchain is " + std::to_string(chosen_swapchain_format_) +
+            ", which cannot receive a copy of them.";
+        return false;
+    }
+
     if (left_sc_.handle != XR_NULL_HANDLE && right_sc_.handle != XR_NULL_HANDLE &&
         left_sc_.width == width && left_sc_.height == height) {
         return true;
@@ -811,7 +856,7 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
 
     if (has_valid_input) {
         std::string sc_err;
-        if (!ensure_swapchains(frame.width, frame.height, sc_err)) {
+        if (!ensure_swapchains(frame.width, frame.height, frame.dxgi_format, sc_err)) {
             out_telemetry.status_message = sc_err;
             return false;
         }

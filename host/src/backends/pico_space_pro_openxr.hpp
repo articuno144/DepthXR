@@ -50,7 +50,7 @@ private:
         std::vector<XrSwapchainImageD3D11KHR> images;
     };
 
-    bool ensure_swapchains(uint32_t width, uint32_t height, std::string& out_error);
+    bool ensure_swapchains(uint32_t width, uint32_t height, uint32_t src_format, std::string& out_error);
     void destroy_swapchains();
     void poll_xr_events();
     void mark_session_lost(std::string reason);
