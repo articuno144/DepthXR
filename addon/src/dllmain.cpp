@@ -276,10 +276,6 @@ void on_destroy_device(device* dev) {
     }
 }
 
-bool on_create_resource(device* dev, resource_desc& desc, subresource_data* init, resource_usage state) {
-    return g_state.depth_tracker.on_create_resource(dev, desc, init, state);
-}
-
 void on_init_resource(device* dev, const resource_desc& desc, const subresource_data* init, resource_usage state, resource res) {
     g_state.depth_tracker.on_init_resource(dev, desc, init, state, res);
 }
@@ -649,7 +645,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpvReserved) {
 
             reshade::register_event<reshade::addon_event::init_device>(on_init_device);
             reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
-            reshade::register_event<reshade::addon_event::create_resource>(on_create_resource);
             reshade::register_event<reshade::addon_event::init_resource>(on_init_resource);
             reshade::register_event<reshade::addon_event::destroy_resource>(on_destroy_resource);
             reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_rtv_dsv);
@@ -675,7 +670,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpvReserved) {
                 reshade::unregister_event<reshade::addon_event::reshade_overlay>(on_reshade_hud_overlay);
                 reshade::unregister_event<reshade::addon_event::init_device>(on_init_device);
                 reshade::unregister_event<reshade::addon_event::destroy_device>(on_destroy_device);
-                reshade::unregister_event<reshade::addon_event::create_resource>(on_create_resource);
                 reshade::unregister_event<reshade::addon_event::init_resource>(on_init_resource);
                 reshade::unregister_event<reshade::addon_event::destroy_resource>(on_destroy_resource);
                 reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_rtv_dsv);

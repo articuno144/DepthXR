@@ -50,12 +50,6 @@ public:
     DepthTracker() = default;
     ~DepthTracker() = default;
 
-    bool on_create_resource(
-        reshade::api::device* device,
-        reshade::api::resource_desc& desc,
-        reshade::api::subresource_data* initial_data,
-        reshade::api::resource_usage initial_state);
-
     void on_init_resource(
         reshade::api::device* device,
         const reshade::api::resource_desc& desc,

@@ -33,41 +33,6 @@ format DepthTracker::to_typeless_depth_format(format fmt) noexcept {
     }
 }
 
-bool DepthTracker::on_create_resource(
-    device* dev,
-    resource_desc& desc,
-    subresource_data*,
-    resource_usage)
-{
-    if (!dev) return false;
-    if (desc.type != resource_type::texture_2d) return false;
-    if ((desc.usage & resource_usage::depth_stencil) == resource_usage::undefined) return false;
-    if (desc.texture.width < 320 || desc.texture.height < 200) return false;
-    if (desc.texture.samples > 1) return false;
-
-    bool modified = false;
-    if ((desc.usage & resource_usage::shader_resource) == resource_usage::undefined) {
-        desc.usage |= resource_usage::shader_resource;
-        modified = true;
-    }
-    if ((desc.usage & resource_usage::copy_source) == resource_usage::undefined) {
-        desc.usage |= resource_usage::copy_source;
-        modified = true;
-    }
-
-    const format typeless = to_typeless_depth_format(desc.texture.format);
-    if (typeless != desc.texture.format) {
-        // Only widen concrete depth formats on D3D11/D3D12 where typeless is required for dual DSV+SRV
-        const auto api = dev->get_api();
-        if (api == device_api::d3d11 || api == device_api::d3d12) {
-            desc.texture.format = typeless;
-            modified = true;
-        }
-    }
-
-    return modified;
-}
-
 void DepthTracker::on_init_resource(
     device* dev,
     const resource_desc& desc,
