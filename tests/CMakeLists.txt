@@ -3,11 +3,13 @@ set(GEN_DIR "${CMAKE_BINARY_DIR}/addon/generated")
 
 add_executable(depthxr_tests
     test_core_and_gpu_ipc.cpp
+    "${CMAKE_SOURCE_DIR}/addon/src/profile_store.cpp"
 )
 add_dependencies(depthxr_tests DepthXR_Addon)
 
 target_include_directories(depthxr_tests PRIVATE
     "${GEN_DIR}"
+    "${CMAKE_SOURCE_DIR}/addon/src"
 )
 
 target_link_libraries(depthxr_tests PRIVATE

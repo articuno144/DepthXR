@@ -330,10 +330,10 @@ bool IpcConsumer::poll_frame(
     out_frame.height = eye_height_;
     out_frame.dxgi_format = eye_format_;
     out_frame.frame_index = target;
-    out_frame.screen.distance_m = a.screen_distance_m > 0.2f ? a.screen_distance_m : 2.0f;
-    out_frame.screen.width_m = a.screen_width_m > 0.2f ? a.screen_width_m : 2.80f;
-    out_frame.screen.height_offset_m = std::clamp(a.screen_height_offset_m, -1.5f, 1.5f);
-    out_frame.screen.curve_radius_m = a.screen_curve_radius_m > 0.5f ? a.screen_curve_radius_m : 3.2f;
+    out_frame.screen.distance_m = limits::screen_distance_m.clamp(a.screen_distance_m);
+    out_frame.screen.width_m = limits::screen_width_m.clamp(a.screen_width_m);
+    out_frame.screen.height_offset_m = limits::screen_height_offset_m.clamp(a.screen_height_offset_m);
+    out_frame.screen.curve_radius_m = limits::screen_curve_radius_m.clamp(a.screen_curve_radius_m);
     out_frame.screen.use_curved_screen = (a.use_curved_screen != 0);
     out_frame.screen.flip_x_override = to_flip_override(a.xr_flip_x);
     out_frame.screen.flip_y_override = to_flip_override(a.xr_flip_y);

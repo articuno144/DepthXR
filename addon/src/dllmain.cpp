@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -41,8 +42,8 @@ struct AddonGlobalState {
     uint32_t foreign_presents = 0;
     std::string active_api_name = "Unknown";
     std::string game_exe_name;
-    std::string addon_dir;
-    std::string profile_path;
+    std::filesystem::path game_dir;
+    std::filesystem::path profile_path;
     std::string last_depth_summary = "Initializing...";
 
     uint32_t generation = 0;
@@ -109,10 +110,8 @@ std::wstring resolve_host_exe_path() {
         if (file_exists_w(p)) return p;
     }
 
-    if (!g_state.addon_dir.empty()) {
-        std::filesystem::path local_host = std::filesystem::path(utf8_to_wide(g_state.addon_dir)) / L"DepthXRHost.exe";
-        if (file_exists_w(local_host.wstring())) return local_host.wstring();
-    }
+    const std::filesystem::path local_host = g_state.game_dir / L"DepthXRHost.exe";
+    if (file_exists_w(local_host.wstring())) return local_host.wstring();
 
     HKEY hkey = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DepthXR", 0, KEY_READ, &hkey) == ERROR_SUCCESS) {
@@ -301,32 +300,43 @@ const char* api_to_string(device_api api) {
     }
 }
 
+// The folder that holds ReShade.ini, which is the game's folder unless the user moved it. ReShade
+// reports it as UTF-8 of any length, so it is converted and never passed to an ANSI file function.
+std::filesystem::path reshade_base_dir() {
+    size_t size = 0;
+    reshade::get_reshade_base_path(nullptr, &size);
+    std::string utf8(size, '\0');
+    reshade::get_reshade_base_path(utf8.data(), &size);
+    utf8.resize(size);
+    return std::filesystem::path(utf8_to_wide(utf8));
+}
+
+void load_profile() {
+    const std::string shown_path = wide_to_utf8(g_state.profile_path.wstring());
+    const ProfileLoad profile = ProfileStore::load(g_state.profile_path, g_state.settings);
+    switch (profile.status) {
+        case ProfileLoad::Status::Loaded:
+            reshade::log::message(reshade::log::level::info,
+                ("[DepthXR] Loaded per-game stereo profile: " + shown_path).c_str());
+            break;
+        case ProfileLoad::Status::NotJson:
+            reshade::log::message(reshade::log::level::warning,
+                ("[DepthXR] " + shown_path + " is not a JSON object, so the default settings are used.").c_str());
+            break;
+        case ProfileLoad::Status::Missing:
+            break;
+    }
+    for (const std::string& key : profile.ignored_keys) {
+        reshade::log::message(reshade::log::level::warning,
+            ("[DepthXR] DepthXR.json: \"" + key + "\" has the wrong value type and keeps its default.").c_str());
+    }
+}
+
 void init_ipc_and_profile() {
     g_state.game_exe_name = get_current_exe_filename();
-
-    char base_path[MAX_PATH] = {};
-    size_t base_size = sizeof(base_path);
-    reshade::get_reshade_base_path(base_path, &base_size);
-    std::string game_dir(base_path);
-    if (game_dir.empty()) {
-        char exe_full[MAX_PATH] = {};
-        GetModuleFileNameA(nullptr, exe_full, MAX_PATH);
-        game_dir = std::filesystem::path(exe_full).parent_path().string();
-    }
-
-    g_state.addon_dir = game_dir;
-    g_state.profile_path = ProfileStore::get_default_profile_path(game_dir);
-    if (ProfileStore::load(g_state.profile_path, g_state.settings)) {
-        std::string msg = "[DepthXR] Loaded per-game stereo profile: " + g_state.profile_path;
-        reshade::log::message(reshade::log::level::info, msg.c_str());
-    } else {
-        const auto stem = std::filesystem::path(g_state.game_exe_name).stem().string();
-        const auto preset_path = (std::filesystem::path(game_dir) / "presets" / (stem + ".json")).string();
-        if (ProfileStore::load(preset_path, g_state.settings)) {
-            std::string msg = "[DepthXR] Loaded bundled preset: " + preset_path;
-            reshade::log::message(reshade::log::level::info, msg.c_str());
-        }
-    }
+    g_state.game_dir = reshade_base_dir();
+    g_state.profile_path = g_state.game_dir / L"DepthXR.json";
+    load_profile();
 
     if (g_state.ipc.create_or_open(kIpcSharedMemoryName)) {
         reshade::log::message(reshade::log::level::info, "[DepthXR] Shared memory IPC ready.");
@@ -486,9 +496,11 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
         set_toast(g_state.settings.enabled ? "DepthXR: Stereo 3D Enabled (F9)" : "DepthXR: Stereo 3D Paused (F9)", 3.0f);
     }
     if (runtime->is_key_pressed(VK_F10)) {
-        g_state.settings.desktop_preview_mode = (g_state.settings.desktop_preview_mode + 1) % 6;
         static const char* kPreviewNames[] = { "Off (2D)", "Full-SBS", "Half-SBS", "Anaglyph", "Depth Map", "Inpaint Mask" };
-        set_toast(std::string("DepthXR: Desktop Preview -> ") + kPreviewNames[g_state.settings.desktop_preview_mode], 2.5f);
+        static_assert(std::size(kPreviewNames) == limits::desktop_preview_mode.max + 1);
+        int32_t& mode = g_state.settings.desktop_preview_mode;
+        mode = (mode >= limits::desktop_preview_mode.max) ? limits::desktop_preview_mode.min : mode + 1;
+        set_toast(std::string("DepthXR: Desktop Preview -> ") + kPreviewNames[mode], 2.5f);
     }
     if (runtime->is_key_pressed(VK_F11) && g_state.ipc) {
         g_state.ipc.get()->host.recenter_seq.fetch_add(1, std::memory_order_acq_rel);
@@ -498,25 +510,25 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
         request_reconnect_or_launch_host("DepthXR: Reconnecting PICO Space Pro 3D view (F12)...");
     }
     if (runtime->is_key_pressed(VK_PRIOR)) {
-        g_state.settings.screen_width_m = std::clamp(g_state.settings.screen_width_m + 0.20f, 0.8f, 6.0f);
+        g_state.settings.screen_width_m = limits::screen_width_m.clamp(g_state.settings.screen_width_m + 0.20f);
         char msg[96] = {};
         std::snprintf(msg, sizeof(msg), "DepthXR: Screen Width %.2f m (PageUp/PageDown)", g_state.settings.screen_width_m);
         set_toast(msg, 2.5f);
     }
     if (runtime->is_key_pressed(VK_NEXT)) {
-        g_state.settings.screen_width_m = std::clamp(g_state.settings.screen_width_m - 0.20f, 0.8f, 6.0f);
+        g_state.settings.screen_width_m = limits::screen_width_m.clamp(g_state.settings.screen_width_m - 0.20f);
         char msg[96] = {};
         std::snprintf(msg, sizeof(msg), "DepthXR: Screen Width %.2f m (PageUp/PageDown)", g_state.settings.screen_width_m);
         set_toast(msg, 2.5f);
     }
     if (runtime->is_key_down(VK_CONTROL) && runtime->is_key_pressed(VK_UP)) {
-        g_state.settings.screen_height_offset_m = std::clamp(g_state.settings.screen_height_offset_m + 0.08f, -1.2f, 1.2f);
+        g_state.settings.screen_height_offset_m = limits::screen_height_offset_m.clamp(g_state.settings.screen_height_offset_m + 0.08f);
         char msg[96] = {};
         std::snprintf(msg, sizeof(msg), "DepthXR: Screen Height %+.2f m (Ctrl+Up/Down)", g_state.settings.screen_height_offset_m);
         set_toast(msg, 2.5f);
     }
     if (runtime->is_key_down(VK_CONTROL) && runtime->is_key_pressed(VK_DOWN)) {
-        g_state.settings.screen_height_offset_m = std::clamp(g_state.settings.screen_height_offset_m - 0.08f, -1.2f, 1.2f);
+        g_state.settings.screen_height_offset_m = limits::screen_height_offset_m.clamp(g_state.settings.screen_height_offset_m - 0.08f);
         char msg[96] = {};
         std::snprintf(msg, sizeof(msg), "DepthXR: Screen Height %+.2f m (Ctrl+Up/Down)", g_state.settings.screen_height_offset_m);
         set_toast(msg, 2.5f);
@@ -690,10 +702,11 @@ void on_draw_overlay(effect_runtime*) {
     draw_depthxr_overlay(ui);
 
     if (ui.request_save_profile) {
+        const std::string shown_path = wide_to_utf8(g_state.profile_path.wstring());
         if (ProfileStore::save(g_state.profile_path, g_state.settings)) {
-            set_toast("Saved preset to " + g_state.profile_path, 3.5f);
+            set_toast("Saved preset to " + shown_path, 3.5f);
         } else {
-            set_toast("Failed to save preset!", 4.0f);
+            set_toast("Could not write " + shown_path + ". The game folder may be read-only.", 6.0f);
         }
     }
     if (ui.request_reset_defaults) {

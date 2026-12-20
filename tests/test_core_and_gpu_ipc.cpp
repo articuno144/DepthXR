@@ -5,6 +5,7 @@
 #include <depthxr/stereo_params.hpp>
 #include <depthxr/win_sync.hpp>
 
+#include "profile_store.hpp"
 #include "stereo_dibr_hlsl.hpp"
 
 #include <d3d11_4.h>
@@ -16,6 +17,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <vector>
 
@@ -57,6 +60,76 @@ void test_stereo_math() {
     const float d_extreme = depthxr::compute_disparity_px(0.001f, 2000, 10.0f, 0.9f, 3.0f);
     EXPECT_TRUE(std::abs(d_extreme) <= 2000.0f * 0.03f + 0.1f,
         "Stereo disparity comfort clamp prevents eye strain");
+}
+
+void write_text_file(const std::filesystem::path& path, const std::string& text) {
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
+}
+
+void test_profile_store() {
+    using depthxr::ProfileLoad;
+    using depthxr::ProfileStore;
+    using depthxr::StereoSettings;
+    namespace fs = std::filesystem;
+
+    StereoSettings defaults;
+    depthxr::sanitize(defaults);
+    EXPECT_TRUE(defaults == StereoSettings{}, "Default settings lie inside their own limits");
+
+    const fs::path dir = fs::temp_directory_path() / L"DepthXR 测试 游戏 тест";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const fs::path file = dir / L"DepthXR.json";
+
+    StereoSettings loaded;
+    EXPECT_TRUE(ProfileStore::load(file, loaded).status == ProfileLoad::Status::Missing && loaded == StereoSettings{},
+        "A missing profile reports Missing and changes nothing");
+
+    StereoSettings custom;
+    custom.enabled = false;
+    custom.separation = 2.25f;
+    custom.depth_convention = static_cast<int32_t>(depthxr::DepthConvention::ReversedZ);
+    custom.edge_dilation_px = 4;
+    custom.screen_width_m = 4.4f;
+    custom.xr_flip_y = depthxr::FlipOverride::On;
+    custom.host_exe_path = "D:\\Games\\DepthXR 游戏\\DepthXRHost.exe";
+    custom.desktop_preview_mode = static_cast<int32_t>(depthxr::DesktopPreviewMode::Anaglyph);
+    write_text_file(file, "stale content of an earlier save");
+    const bool saved = ProfileStore::save(file, custom);
+    loaded = StereoSettings{};
+    const ProfileLoad round_trip = ProfileStore::load(file, loaded);
+    EXPECT_TRUE(saved && round_trip.status == ProfileLoad::Status::Loaded &&
+                loaded == custom && round_trip.ignored_keys.empty(),
+        "A profile round-trips through a folder with a non-ASCII name and replaces the old file");
+    EXPECT_TRUE(!fs::exists(dir / L"DepthXR.json.tmp"), "Saving leaves no temporary file behind");
+
+    EXPECT_TRUE(!ProfileStore::save(dir / L"no such folder" / L"DepthXR.json", custom),
+        "Saving into a folder that does not exist reports failure");
+
+    write_text_file(file,
+        "\xEF\xBB\xBF{ \"separation\": \"2\", \"enabled\": 1, \"edge_dilation_px\": 2.5, \"host_exe_path\": null,"
+        " \"convergence\": 0.5, \"max_disparity_pct\": 1e300, \"desktop_preview_mode\": 99,"
+        " \"depth_convention\": -7, \"screen_width_m\": -3 }");
+    loaded = StereoSettings{};
+    const ProfileLoad mixed = ProfileStore::load(file, loaded);
+    StereoSettings expected;
+    expected.convergence = 0.5f;
+    expected.max_disparity_pct = depthxr::limits::max_disparity_pct.max;
+    expected.desktop_preview_mode = depthxr::limits::desktop_preview_mode.max;
+    expected.depth_convention = depthxr::limits::depth_convention.min;
+    expected.screen_width_m = depthxr::limits::screen_width_m.min;
+    EXPECT_TRUE(mixed.status == ProfileLoad::Status::Loaded && loaded == expected,
+        "Wrong-typed keys keep their defaults, later keys still load, out-of-range values are clamped");
+    EXPECT_TRUE(mixed.ignored_keys == std::vector<std::string>({ "enabled", "separation", "edge_dilation_px", "host_exe_path" }),
+        "Every wrong-typed key is reported");
+
+    write_text_file(file, "{ \"separation\": 2.0, }");
+    loaded = StereoSettings{};
+    EXPECT_TRUE(ProfileStore::load(file, loaded).status == ProfileLoad::Status::NotJson && loaded == StereoSettings{},
+        "A profile with a syntax error reports NotJson and changes nothing");
+
+    fs::remove_all(dir);
 }
 
 void test_headset_profile_and_extensibility() {
@@ -1011,6 +1084,7 @@ void test_auto_depth_aligner_and_lens_distortion() {
 int main() {
     std::printf("=== Running DepthXR Core & GPU Interop Test Suite ===\n");
     test_stereo_math();
+    test_profile_store();
     test_headset_profile_and_extensibility();
     test_d3d11_and_d3d12_zero_copy_gpu_interop();
     test_hlsl_dibr_stereo_compute_pipeline();

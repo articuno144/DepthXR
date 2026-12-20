@@ -2,15 +2,27 @@
 
 #include <depthxr/stereo_params.hpp>
 
+#include <filesystem>
 #include <string>
+#include <vector>
 
 namespace depthxr {
 
+struct ProfileLoad {
+    enum class Status { Loaded, Missing, NotJson };
+    Status status;
+    // Keys whose value had the wrong JSON type. Their settings were left untouched.
+    std::vector<std::string> ignored_keys;
+};
+
 class ProfileStore {
 public:
-    static std::string get_default_profile_path(const std::string& game_dir);
-    static bool load(const std::string& path, StereoSettings& settings);
-    static bool save(const std::string& path, const StereoSettings& settings);
+    // A key that is absent leaves its setting untouched. After a successful load every numeric
+    // setting lies inside its range from depthxr::limits.
+    static ProfileLoad load(const std::filesystem::path& path, StereoSettings& settings);
+
+    // Replaces the file in one step, so a failed write leaves the previous profile in place.
+    static bool save(const std::filesystem::path& path, const StereoSettings& settings);
 };
 
 }

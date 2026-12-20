@@ -7,9 +7,19 @@
 #include <depthxr/win_sync.hpp>
 
 #include <cstdio>
+#include <iterator>
 #include <string>
 
 namespace depthxr {
+
+namespace {
+
+// Ctrl+Click lets the user type any number into a slider, so every slider clamps to its range.
+bool slider(const char* label, float& value, FloatRange range, const char* format) {
+    return ImGui::SliderFloat(label, &value, range.min, range.max, format, ImGuiSliderFlags_AlwaysClamp);
+}
+
+}
 
 void draw_depthxr_overlay(AddonUiState& state) {
     if (!state.settings) return;
@@ -103,33 +113,33 @@ void draw_depthxr_overlay(AddonUiState& state) {
     }
 
     if (ImGui::CollapsingHeader("1. Stereo Depth & Comfort", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::SliderFloat("Stereo Separation", &s.separation, 0.0f, 4.0f, "%.2f");
-        ImGui::SliderFloat("Convergence Plane", &s.convergence, 0.05f, 0.95f, "%.2f");
-        ImGui::SliderFloat("Max Disparity Clamp (%)", &s.max_disparity_pct, 0.5f, 6.0f, "%.2f%%");
-        ImGui::SliderFloat("Micro Head-Parallax Strength", &s.micro_parallax_strength, 0.0f, 1.0f, "%.2f");
-        ImGui::SliderFloat("Per-Eye Resolution Scale", &s.output_scale, 0.5f, 1.0f, "%.2f");
+        slider("Stereo Separation", s.separation, limits::separation, "%.2f");
+        slider("Convergence Plane", s.convergence, limits::convergence, "%.2f");
+        slider("Max Disparity Clamp (%)", s.max_disparity_pct, limits::max_disparity_pct, "%.2f%%");
+        slider("Micro Head-Parallax Strength", s.micro_parallax_strength, limits::micro_parallax_strength, "%.2f");
+        slider("Per-Eye Resolution Scale", s.output_scale, limits::output_scale, "%.2f");
     }
 
     if (ImGui::CollapsingHeader("2. Disocclusion Inpainting & HUD Protection", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::SliderInt("Anti-Halo Edge Dilation (px)", &s.edge_dilation_px, 0, 4);
-        ImGui::SliderFloat("Background Inpaint Strength", &s.inpaint_strength, 0.0f, 1.0f, "%.2f");
-        ImGui::SliderFloat("Temporal History Fill", &s.temporal_blend, 0.0f, 0.85f, "%.2f");
-        ImGui::SliderFloat("Depth Edge Threshold", &s.depth_edge_threshold, 0.01f, 0.30f, "%.3f");
+        ImGui::SliderInt("Anti-Halo Edge Dilation (px)", &s.edge_dilation_px, limits::edge_dilation_px.min, limits::edge_dilation_px.max, "%d", ImGuiSliderFlags_AlwaysClamp);
+        slider("Background Inpaint Strength", s.inpaint_strength, limits::inpaint_strength, "%.2f");
+        slider("Temporal History Fill", s.temporal_blend, limits::temporal_blend, "%.2f");
+        slider("Depth Edge Threshold", s.depth_edge_threshold, limits::depth_edge_threshold, "%.3f");
         ImGui::Separator();
         ImGui::Checkbox("HUD / 2D UI Protection (Keep UI flat & crisp)", &s.hud_protection);
         if (s.hud_protection) {
-            ImGui::SliderFloat("HUD Near-Clip Threshold", &s.hud_depth_threshold, 0.0001f, 0.02f, "%.4f");
-            ImGui::SliderFloat("HUD Parallax Offset (%)", &s.hud_parallax_offset, -1.0f, 1.0f, "%.2f%%");
+            slider("HUD Near-Clip Threshold", s.hud_depth_threshold, limits::hud_depth_threshold, "%.4f");
+            slider("HUD Parallax Offset (%)", s.hud_parallax_offset, limits::hud_parallax_offset, "%.2f%%");
         }
     }
 
     if (ImGui::CollapsingHeader("3. PICO Space Pro Virtual Screen (PageUp/Down: Resize | Ctrl+Up/Down: Height | F11: Recenter)", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::Checkbox("Use Curved Cylinder Screen (XR_KHR_composition_layer_cylinder)", &s.use_curved_screen);
-        ImGui::SliderFloat("Screen Width (m)", &s.screen_width_m, 0.8f, 6.0f, "%.2f m");
-        ImGui::SliderFloat("Screen Distance (m)", &s.screen_distance_m, 0.8f, 6.0f, "%.2f m");
-        ImGui::SliderFloat("Height Offset from Eyes (m)", &s.screen_height_offset_m, -1.2f, 1.2f, "%+.2f m");
+        slider("Screen Width (m)", s.screen_width_m, limits::screen_width_m, "%.2f m");
+        slider("Screen Distance (m)", s.screen_distance_m, limits::screen_distance_m, "%.2f m");
+        slider("Height Offset from Eyes (m)", s.screen_height_offset_m, limits::screen_height_offset_m, "%+.2f m");
         if (s.use_curved_screen) {
-            ImGui::SliderFloat("Curve Radius (m)", &s.screen_curve_radius_m, 1.5f, 8.0f, "%.2f m");
+            slider("Curve Radius (m)", s.screen_curve_radius_m, limits::screen_curve_radius_m, "%.2f m");
         }
         ImGui::Separator();
         const char* flip_items[] = { "Auto (Runtime Default)", "Force Off", "Force On" };
@@ -151,8 +161,8 @@ void draw_depthxr_overlay(AddonUiState& state) {
         if (ImGui::Combo("Depth Z Convention", &conv_idx, conv_items, 3)) {
             s.depth_convention = conv_idx - 1;
         }
-        ImGui::SliderFloat("Near Plane", &s.depth_near, 0.01f, 5.0f, "%.3f");
-        ImGui::SliderFloat("Far Plane", &s.depth_far, 10.0f, 1000.0f, "%.1f");
+        slider("Near Plane", s.depth_near, limits::depth_near, "%.3f");
+        slider("Far Plane", s.depth_far, limits::depth_far, "%.1f");
         ImGui::Checkbox("Logarithmic Depth", &s.depth_logarithmic);
         ImGui::SameLine();
         ImGui::Checkbox("Flip Depth Vertically", &s.depth_flip_y);
@@ -169,11 +179,11 @@ void draw_depthxr_overlay(AddonUiState& state) {
             state.request_recalibrate_align = true;
         }
         ImGui::Text("Alignment Status: %s", state.depth_align_status.c_str());
-        ImGui::SliderFloat("Manual Depth UV Scale X", &s.depth_scale_x, 0.75f, 1.25f, "%.4f");
-        ImGui::SliderFloat("Manual Depth UV Scale Y", &s.depth_scale_y, 0.75f, 1.25f, "%.4f");
-        ImGui::SliderFloat("Manual Depth Radial Lens K1", &s.depth_lens_k1, -0.25f, 0.25f, "%+.4f");
-        ImGui::SliderFloat("Manual Depth UV Offset X", &s.depth_offset_x, -0.15f, 0.15f, "%+.4f");
-        ImGui::SliderFloat("Manual Depth UV Offset Y", &s.depth_offset_y, -0.15f, 0.15f, "%+.4f");
+        slider("Manual Depth UV Scale X", s.depth_scale_x, limits::depth_scale, "%.4f");
+        slider("Manual Depth UV Scale Y", s.depth_scale_y, limits::depth_scale, "%.4f");
+        slider("Manual Depth Radial Lens K1", s.depth_lens_k1, limits::depth_lens_k1, "%+.4f");
+        slider("Manual Depth UV Offset X", s.depth_offset_x, limits::depth_offset, "%+.4f");
+        slider("Manual Depth UV Offset Y", s.depth_offset_y, limits::depth_offset, "%+.4f");
 
         if (state.depth_tracker) {
             const auto candidates = state.depth_tracker->get_last_frame_candidates();
@@ -202,7 +212,7 @@ void draw_depthxr_overlay(AddonUiState& state) {
     }
 
     if (ImGui::CollapsingHeader("5. Desktop Monitor Diagnostic Preview (F10)")) {
-        const char* preview_items[] = {
+        static const char* const preview_items[] = {
             "Off (Keep Monitor 2D - Recommended for VR)",
             "Full Side-by-Side (SBS)",
             "Half Side-by-Side (SBS)",
@@ -210,7 +220,8 @@ void draw_depthxr_overlay(AddonUiState& state) {
             "Linearized Depth Map (+ Green HUD Mask)",
             "Disocclusion Inpaint Mask (Red = Filled)"
         };
-        ImGui::Combo("Desktop Preview", &s.desktop_preview_mode, preview_items, 6);
+        static_assert(std::size(preview_items) == limits::desktop_preview_mode.max + 1);
+        ImGui::Combo("Desktop Preview", &s.desktop_preview_mode, preview_items, static_cast<int>(std::size(preview_items)));
         ImGui::TextWrapped("Note: Zero-copy Left/Right eye textures are ALWAYS streamed to DepthXRHost even when Desktop Preview is Off.");
     }
 }
