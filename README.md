@@ -25,7 +25,7 @@ DepthXR turns ordinary 2D DirectX 11 and DirectX 12 PC games into crisp, low-lat
 ![4K Close-Up Characters Stereo 3D Showcase](docs/validation_assets/Endfield_Cutscene_4K_Stereo.jpg)
 
 ### 3. *It Takes Two* — Deep 3D Foreground/Background Separation (Unreal Engine 4 DX11, `58.0 px` stereo span)
-![It Takes Two Stereo 3D Showcase](docs/validation_assets/It_Takes_Two_UE4_DX11.png)
+![It Takes Two Stereo 3D Showcase](docs/validation_assets/It_Takes_Two_UE4_DX11.jpg)
 
 ### 4. *Journey* — Continuous Dynamic Lens Auto-Alignment (Custom DX11, Standard-Z, `83.5 px` stereo span)
 ![Journey Stereo 3D Showcase](docs/validation_assets/Journey_DX11_Stereo.jpg)

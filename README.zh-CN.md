@@ -25,7 +25,7 @@ DepthXR 能够把普通的 2D DirectX 11 / DirectX 12 PC 游戏实时转化为�
 ![4K 角色特写双目 3D 效果](docs/validation_assets/Endfield_Cutscene_4K_Stereo.jpg)
 
 ### 3. 《双人成行 (It Takes Two)》— 强景深前景/背景分离（Unreal Engine 4 DX11，视差跨度 `58.0 px`）
-![双人成行双目 3D 效果](docs/validation_assets/It_Takes_Two_UE4_DX11.png)
+![双人成行双目 3D 效果](docs/validation_assets/It_Takes_Two_UE4_DX11.jpg)
 
 ### 4. 《风之旅人 (Journey)》— 动态后处理镜头畸变实时自动对齐（自研 DX11，Standard-Z，视差跨度 `83.5 px`）
 ![风之旅人双目 3D 效果](docs/validation_assets/Journey_DX11_Stereo.jpg)

@@ -62,7 +62,7 @@ Every game below was tested through the **complete production pipeline**:
   - Non-1:1 supersampled depth buffer resampling (`2400x1352` UE4 depth mapped cleanly onto `1920x1080` output).
   - Continuous-surface segment-crossing warp renders razor-sharp mailbox typography (`164 Goodwin`), smooth depth gradient across the lawn and suburban background, and clean background-biased disocclusion fill around the foreground mailbox post.
 
-![It Takes Two UE4 DX11 Stereo Verification Sheet](validation_assets/It_Takes_Two_UE4_DX11.png)
+![It Takes Two UE4 DX11 Stereo Verification Sheet](validation_assets/It_Takes_Two_UE4_DX11.jpg)
 
 ---
 
@@ -73,7 +73,7 @@ Every game below was tested through the **complete production pipeline**:
   - Full 4K stereo synthesis (`3840x2160` Left + `3840x2160` Right) executes in **`0.21 – 0.35 ms`** on RTX 5090 while maintaining **`156 FPS`**.
   - Thin foreground tree branches occluding the luminous blue moon exhibit clean horizontal stereo separation (`84.0 px` span across 4K width, `NCC = 0.9123`) with zero bright-halo bleeding.
 
-![Before Your Eyes Unity DX11 4K Stereo Verification Sheet](validation_assets/Before_Your_Eyes_Unity_DX11_4K.png)
+![Before Your Eyes Unity DX11 4K Stereo Verification Sheet](validation_assets/Before_Your_Eyes_Unity_DX11_4K.jpg)
 
 ---
 
@@ -84,7 +84,7 @@ Every game below was tested through the **complete production pipeline**:
   - **Mid-Frame Copy-Before-Clear Depth Preservation**: Terra Nil clears its primary `1920x1080` depth buffer before UI passes; `DepthTracker` automatically snapshots the 118–120 draw Reversed-Z scene depth immediately prior to the clear, preserving true 3D depth separation across foreground panels, orbiting satellite, and deep starfield (`68.0 px` disparity span, `NCC = 0.9287`).
   - Ultra-low D3D12 compute overhead: **`0.08 – 0.13 ms`** per frame at **`162+ FPS`**.
 
-![Terra Nil Unity DX12 Stereo Verification Sheet](validation_assets/Terra_Nil_Unity_DX12.png)
+![Terra Nil Unity DX12 Stereo Verification Sheet](validation_assets/Terra_Nil_Unity_DX12.jpg)
 
 ---
 

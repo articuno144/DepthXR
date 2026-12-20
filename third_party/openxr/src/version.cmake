@@ -46,7 +46,7 @@ if(${len} EQUAL 1)
     string(
         REGEX
         REPLACE
-            "^.+\\(([^\)]+)\\).+$"
+            "^.+\\(([^\)]+)\\).*$"
             "\\1"
             VERSION_WITH_WHITESPACE
             ${cur_line}
