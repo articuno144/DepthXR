@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cwchar>
 #include <filesystem>
 #include <iterator>
 #include <memory>
@@ -51,9 +52,11 @@ struct AddonGlobalState {
     uint32_t eye_width = 0;
     uint32_t eye_height = 0;
     uint64_t published_frames = 0;
+    uint64_t frames_seen = 0;
     bool processed_in_finish_effects = false;
+    bool overlay_open = false;
     bool has_valid_depth = false;
-    bool prev_has_valid_depth = false;
+    bool prev_depth_selected = false;
     bool logged_rich_scene_depth = false;
     std::string last_logged_depth_sig;
     bool host_auto_launch_attempted = false;
@@ -75,6 +78,10 @@ void set_toast(const std::string& msg, float seconds = 3.5f) {
     g_state.toast_message = msg;
     g_state.toast_expire_tp = std::chrono::steady_clock::now() +
         std::chrono::milliseconds(static_cast<int>(seconds * 1000.0f));
+}
+
+std::string current_toast() {
+    return (std::chrono::steady_clock::now() < g_state.toast_expire_tp) ? g_state.toast_message : std::string();
 }
 
 bool file_exists_w(const std::wstring& path) {
@@ -113,19 +120,18 @@ std::wstring resolve_host_exe_path() {
     const std::filesystem::path local_host = g_state.game_dir / L"DepthXRHost.exe";
     if (file_exists_w(local_host.wstring())) return local_host.wstring();
 
-    HKEY hkey = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DepthXR", 0, KEY_READ, &hkey) == ERROR_SUCCESS) {
-        wchar_t buf[MAX_PATH * 2] = {};
-        DWORD size = sizeof(buf);
-        DWORD type = 0;
-        const bool ok = (RegQueryValueExW(hkey, L"HostPath", nullptr, &type, reinterpret_cast<LPBYTE>(buf), &size) == ERROR_SUCCESS &&
-                         (type == REG_SZ || type == REG_EXPAND_SZ) && buf[0] != L'\0');
-        RegCloseKey(hkey);
-        if (ok && file_exists_w(buf)) {
-            return std::wstring(buf);
-        }
+    // RegGetValueW terminates the string even when the stored value is not, and reports its size
+    // in bytes including that terminator.
+    DWORD bytes = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\DepthXR", L"HostPath", RRF_RT_REG_SZ, nullptr, nullptr, &bytes) != ERROR_SUCCESS) {
+        return {};
     }
-    return {};
+    std::wstring registered(bytes / sizeof(wchar_t), L'\0');
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\DepthXR", L"HostPath", RRF_RT_REG_SZ, nullptr, registered.data(), &bytes) != ERROR_SUCCESS) {
+        return {};
+    }
+    registered.resize(std::wcslen(registered.c_str()));
+    return file_exists_w(registered) ? registered : std::wstring();
 }
 
 bool try_launch_host(bool manual) {
@@ -460,36 +466,10 @@ bool follow_runtime(effect_runtime* runtime) {
     return true;
 }
 
-// The caller holds g_state.mutex and has checked that this is the followed runtime.
-void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from_present) {
-    device* dev = runtime->get_device();
-    if (!g_state.engine || dev != g_state.active_device) {
-        if (g_state.engine) {
-            retire_published_frames();
-            g_state.engine->shutdown();
-            g_state.engine.reset();
-        }
-        g_state.active_device = nullptr;
-
-        const auto api = dev->get_api();
-        auto eng = (api == device_api::d3d11)
-            ? create_d3d11_stereo_engine()
-            : create_d3d12_stereo_engine();
-        if (!eng || !eng->initialize(dev)) {
-            // Starting the engine compiles every shader, so a device that cannot run it is not
-            // tried again on each frame.
-            g_state.failed_device = dev;
-            g_state.active_runtime = nullptr;
-            reshade::log::message(reshade::log::level::error,
-                "[DepthXR] Stereo 3D stays off for this graphics device. The line above says why.");
-            set_toast("DepthXR cannot run on this game's graphics device. ReShade.log has the reason.", 10.0f);
-            return;
-        }
-        g_state.engine = std::move(eng);
-        g_state.active_device = dev;
-        g_state.active_api_name = api_to_string(api);
-        g_state.announced_texture_epoch = 0;
-    }
+// A key typed into the ReShade overlay (PageUp in a list, a function key bound to a ReShade action)
+// must not also resize the screen or toggle stereo.
+void handle_hotkeys(effect_runtime* runtime) {
+    if (g_state.overlay_open) return;
 
     if (runtime->is_key_pressed(VK_F9)) {
         g_state.settings.enabled = !g_state.settings.enabled;
@@ -533,6 +513,40 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
         std::snprintf(msg, sizeof(msg), "DepthXR: Screen Height %+.2f m (Ctrl+Up/Down)", g_state.settings.screen_height_offset_m);
         set_toast(msg, 2.5f);
     }
+}
+
+// The caller holds g_state.mutex and has checked that this is the followed runtime.
+void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from_present) {
+    device* dev = runtime->get_device();
+    if (!g_state.engine || dev != g_state.active_device) {
+        if (g_state.engine) {
+            retire_published_frames();
+            g_state.engine->shutdown();
+            g_state.engine.reset();
+        }
+        g_state.active_device = nullptr;
+
+        const auto api = dev->get_api();
+        auto eng = (api == device_api::d3d11)
+            ? create_d3d11_stereo_engine()
+            : create_d3d12_stereo_engine();
+        if (!eng || !eng->initialize(dev)) {
+            // Starting the engine compiles every shader, so a device that cannot run it is not
+            // tried again on each frame.
+            g_state.failed_device = dev;
+            g_state.active_runtime = nullptr;
+            reshade::log::message(reshade::log::level::error,
+                "[DepthXR] Stereo 3D stays off for this graphics device. The line above says why.");
+            set_toast("DepthXR cannot run on this game's graphics device. ReShade.log has the reason.", 10.0f);
+            return;
+        }
+        g_state.engine = std::move(eng);
+        g_state.active_device = dev;
+        g_state.active_api_name = api_to_string(api);
+        g_state.announced_texture_epoch = 0;
+    }
+
+    handle_hotkeys(runtime);
 
     const auto now_tp = std::chrono::steady_clock::now();
     const float dt_ms = std::chrono::duration<float, std::milli>(now_tp - g_state.last_frame_tp).count();
@@ -547,23 +561,26 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
     runtime->get_screenshot_width_and_height(&bb_w, &bb_h);
     const SelectedDepthResult depth = g_state.depth_tracker.select_best_and_reset_frame(dev, bb_w, bb_h);
     g_state.last_depth_summary = depth.summary;
-    g_state.has_valid_depth = (depth.resource.handle != 0);
+    const bool depth_selected = (depth.resource.handle != 0);
+    // Counted here and not taken from the published frame index, which stands still while stereo is
+    // paused or the engine cannot publish and would repeat the periodic report on every frame.
+    const uint64_t frame = g_state.frames_seen++;
 
     char cur_depth_sig[96] = {};
-    if (g_state.has_valid_depth) {
+    if (depth_selected) {
         std::snprintf(cur_depth_sig, sizeof(cur_depth_sig), "%ux%u_fmt%u_rz%u_snap%u",
             depth.width, depth.height, static_cast<unsigned>(depth.format),
             depth.detected_reversed_z ? 1u : 0u, depth.from_clear_snapshot ? 1u : 0u);
     }
-    const bool depth_became_valid = (g_state.has_valid_depth && !g_state.prev_has_valid_depth);
-    const bool depth_sig_changed = (g_state.has_valid_depth && g_state.last_logged_depth_sig != cur_depth_sig);
-    const bool rich_scene_ready = (g_state.has_valid_depth && !g_state.logged_rich_scene_depth && depth.draw_calls >= 50);
-    g_state.prev_has_valid_depth = g_state.has_valid_depth;
+    const bool depth_became_valid = (depth_selected && !g_state.prev_depth_selected);
+    const bool depth_sig_changed = (depth_selected && g_state.last_logged_depth_sig != cur_depth_sig);
+    const bool rich_scene_ready = (depth_selected && !g_state.logged_rich_scene_depth && depth.draw_calls >= 50);
+    g_state.prev_depth_selected = depth_selected;
     if (depth_became_valid || depth_sig_changed || rich_scene_ready ||
-        (!g_state.has_valid_depth && (g_state.published_frames % 300 == 30)) ||
-        g_state.published_frames == 60 || g_state.published_frames == 300)
+        (!depth_selected && (frame % 300 == 30)) ||
+        frame == 60 || frame == 300)
     {
-        if (g_state.has_valid_depth) {
+        if (depth_selected) {
             g_state.last_logged_depth_sig = cur_depth_sig;
             if (rich_scene_ready) {
                 g_state.logged_rich_scene_depth = true;
@@ -573,11 +590,11 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
         char dbg[320] = {};
         if (cands.empty()) {
             std::snprintf(dbg, sizeof(dbg), "[DepthXR] Depth diag (frame %llu): 0 candidates seen (bb=%ux%u) | selected=%s",
-                static_cast<unsigned long long>(g_state.published_frames), bb_w, bb_h, depth.summary.c_str());
+                static_cast<unsigned long long>(frame), bb_w, bb_h, depth.summary.c_str());
             reshade::log::message(reshade::log::level::info, dbg);
         } else {
             std::snprintf(dbg, sizeof(dbg), "[DepthXR] Depth diag (frame %llu): %zu cands (bb=%ux%u) | selected=%s",
-                static_cast<unsigned long long>(g_state.published_frames), cands.size(), bb_w, bb_h, depth.summary.c_str());
+                static_cast<unsigned long long>(frame), cands.size(), bb_w, bb_h, depth.summary.c_str());
             reshade::log::message(reshade::log::level::info, dbg);
             const size_t show_n = std::min<size_t>(cands.size(), 8);
             for (size_t i = 0; i < show_n; ++i) {
@@ -630,6 +647,7 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
         runtime, cmd_list, backbuffer, depth, g_state.settings, head_offset, from_present, pub);
     if (!res.ok) return;
 
+    g_state.has_valid_depth = res.used_depth;
     g_state.eye_width = pub.eye_width;
     g_state.eye_height = pub.eye_height;
     g_state.addon_cpu_ms = (g_state.addon_cpu_ms < 0.001f)
@@ -681,6 +699,12 @@ void on_destroy_effect_runtime(effect_runtime* runtime) {
     }
 }
 
+bool on_open_overlay(effect_runtime*, bool open, input_source) {
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    g_state.overlay_open = open;
+    return false;
+}
+
 void on_draw_overlay(effect_runtime*) {
     std::lock_guard<std::mutex> lock(g_state.mutex);
     AddonUiState ui{};
@@ -697,7 +721,7 @@ void on_draw_overlay(effect_runtime*) {
     ui.game_fps = g_state.game_fps;
     ui.published_frames = g_state.published_frames;
     ui.has_valid_depth = g_state.has_valid_depth;
-    ui.toast_message = g_state.toast_message;
+    ui.toast_message = current_toast();
 
     draw_depthxr_overlay(ui);
 
@@ -710,7 +734,10 @@ void on_draw_overlay(effect_runtime*) {
         }
     }
     if (ui.request_reset_defaults) {
-        g_state.settings = StereoSettings{};
+        // The host path is written by the installer and has no control in the overlay, so it stays.
+        StereoSettings defaults;
+        defaults.host_exe_path = std::move(g_state.settings.host_exe_path);
+        g_state.settings = std::move(defaults);
         set_toast("Reset stereo settings to defaults.", 3.5f);
     }
     if (ui.request_recenter && g_state.ipc) {
@@ -734,11 +761,9 @@ void on_reshade_hud_overlay(effect_runtime*) {
     std::string msg;
     {
         std::lock_guard<std::mutex> lock(g_state.mutex);
-        if (g_state.toast_message.empty() || std::chrono::steady_clock::now() >= g_state.toast_expire_tp) {
-            return;
-        }
-        msg = g_state.toast_message;
+        msg = current_toast();
     }
+    if (msg.empty()) return;
 
     ImGui::SetNextWindowPos(ImVec2(24.0f, 24.0f), ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(0.78f);
@@ -785,6 +810,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpvReserved) {
             reshade::register_event<reshade::addon_event::reshade_present>(on_reshade_present);
             reshade::register_event<reshade::addon_event::destroy_effect_runtime>(on_destroy_effect_runtime);
             reshade::register_event<reshade::addon_event::reshade_overlay>(on_reshade_hud_overlay);
+            reshade::register_event<reshade::addon_event::reshade_open_overlay>(on_open_overlay);
             reshade::register_overlay("DepthXR", on_draw_overlay);
             break;
 
@@ -795,6 +821,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpvReserved) {
             if (lpvReserved == nullptr) {
                 reshade::unregister_overlay("DepthXR", on_draw_overlay);
                 reshade::unregister_event<reshade::addon_event::reshade_overlay>(on_reshade_hud_overlay);
+                reshade::unregister_event<reshade::addon_event::reshade_open_overlay>(on_open_overlay);
                 reshade::unregister_event<reshade::addon_event::init_device>(on_init_device);
                 reshade::unregister_event<reshade::addon_event::destroy_device>(on_destroy_device);
                 reshade::unregister_event<reshade::addon_event::init_resource>(on_init_resource);

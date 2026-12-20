@@ -413,6 +413,7 @@ public:
 
         auto t1 = std::chrono::steady_clock::now();
         res.ok = true;
+        res.used_depth = has_valid_depth;
         res.published_frame_index = next_frame;
         res.cpu_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
         return res;

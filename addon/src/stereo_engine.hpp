@@ -73,6 +73,8 @@ struct StereoFrameResult {
     uint64_t published_frame_index = 0;
     float cpu_ms = 0.0f;
     bool ok = false;
+    // False when the selected depth buffer could not be copied, so the frame was made without depth.
+    bool used_depth = false;
 };
 
 class IStereoDibrEngine {

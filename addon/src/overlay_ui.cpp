@@ -195,16 +195,23 @@ void draw_depthxr_overlay(AddonUiState& state) {
             ImGui::Text("Detected Depth Candidates (%zu):", candidates.size());
             for (size_t i = 0; i < candidates.size() && i < 8; ++i) {
                 const auto& c = candidates[i];
-                char label[192] = {};
+                const bool multisampled = c.sample_count > 1;
+                char samples[40] = {};
+                if (multisampled) {
+                    std::snprintf(samples, sizeof(samples), " | %ux MSAA, not usable", c.sample_count);
+                }
+                char label[224] = {};
                 std::snprintf(
                     label, sizeof(label),
-                    "%s0x%llX | %ux%u (%ux) | draws=%u | clear=%s(%.1f) | score=%.0f",
+                    "%s0x%llX | %ux%u%s | draws=%u | clear=%s(%.1f) | score=%.0f",
                     (current_override.handle == c.resource.handle) ? "[LOCKED] " : "",
                     static_cast<unsigned long long>(c.resource.handle),
-                    c.width, c.height, c.sample_count, c.draw_calls,
+                    c.width, c.height, samples, c.draw_calls,
                     c.has_clear_depth ? "yes" : "no", c.last_clear_depth,
                     c.score);
-                if (ImGui::Selectable(label, current_override.handle == c.resource.handle)) {
+                // The engine reads depth with a plain copy, which cannot resolve a multisampled buffer.
+                const ImGuiSelectableFlags flags = multisampled ? ImGuiSelectableFlags_Disabled : ImGuiSelectableFlags_None;
+                if (ImGui::Selectable(label, current_override.handle == c.resource.handle, flags)) {
                     state.depth_tracker->set_manual_override(c.resource);
                 }
             }
