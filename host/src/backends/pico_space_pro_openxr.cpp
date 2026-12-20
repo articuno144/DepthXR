@@ -247,10 +247,8 @@ bool PicoSpaceProOpenXRBackend::initialize(
 
     std::vector<const char*> enabled_exts;
     enabled_exts.push_back(XR_KHR_D3D11_ENABLE_EXTENSION_NAME);
-    if (cylinder_supported_ && cfg_.prefer_curved_cylinder) {
+    if (cylinder_supported_) {
         enabled_exts.push_back(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
-    } else {
-        cylinder_supported_ = false;
     }
     if (has_overlay && cfg_.prefer_overlay_window) {
         enabled_exts.push_back(XR_EXTX_OVERLAY_EXTENSION_NAME);
@@ -416,9 +414,13 @@ bool PicoSpaceProOpenXRBackend::initialize(
         (chosen_blend_mode_ == XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND) ? "ALPHA_BLEND" :
         (chosen_blend_mode_ == XR_ENVIRONMENT_BLEND_MODE_ADDITIVE) ? "ADDITIVE" : "OPAQUE";
 
+    const char* mode_str =
+        !cylinder_supported_ ? "flat-floating-quad (runtime has no cylinder layer)" :
+        cfg_.prefer_curved_cylinder ? "curved-cylinder" : "flat quad, curved on request";
+
     std::printf("[PicoSpaceProOpenXR] Connected to runtime '%s' | Mode=%s | Overlay=%s | Blend=%s | FlipX=%s | FlipY=%s | SwapEyes=%s | SwapchainFmt=%lld\n",
         runtime_name_.c_str(),
-        cylinder_supported_ ? "curved-cylinder" : "flat-floating-quad",
+        mode_str,
         overlay_active_ ? "ON" : "off",
         blend_str,
         auto_flip_x ? "ON" : "off",
@@ -799,8 +801,10 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
     XrCompositionLayerCylinderKHR cyl_l{ XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR };
     XrCompositionLayerCylinderKHR cyl_r{ XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR };
 
+    const bool use_cyl = cylinder_supported_ &&
+        (cfg_.prefer_curved_cylinder || frame.screen.use_curved_screen);
+
     if (fs.shouldRender && has_valid_input) {
-        const bool use_cyl = (cylinder_supported_ && frame.screen.use_curved_screen);
         const bool is_steamvr_rt = (runtime_name_.find("SteamVR") != std::string::npos);
 
         const bool flip_x = resolve_flip_override(frame.screen.flip_x_override, cfg_.flip_x_override, is_steamvr_rt);
@@ -844,8 +848,12 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
             const XrQuaternionf q_yaw{ 0.0f, std::sin(recenter_yaw_ * 0.5f), 0.0f, std::cos(recenter_yaw_ * 0.5f) };
 
             if (use_cyl) {
-                const float radius = std::clamp(frame.screen.curve_radius_m, 1.2f, 12.0f);
-                const float central_angle = std::clamp(screen_w / radius, 0.25f, 2.2f);
+                // radius * centralAngle is the physical screen width, so the radius is what
+                // gets clamped. Clamping the angle instead would resize the screen.
+                const float min_radius = std::max(1.2f, screen_w / 2.2f);
+                const float max_radius = std::max(min_radius, std::min(12.0f, screen_w / 0.25f));
+                const float radius = std::clamp(frame.screen.curve_radius_m, min_radius, max_radius);
+                const float central_angle = screen_w / radius;
                 const XrPosef cyl_pose{
                     q_yaw,
                     { recenter_origin_[0] + fwd_x * (dist - radius),
@@ -915,7 +923,7 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
     if (fs.predictedDisplayPeriod > 0) {
         out_telemetry.display_refresh_hz = 1e9f / static_cast<float>(fs.predictedDisplayPeriod);
     }
-    out_telemetry.status_message = (cylinder_supported_ && frame.screen.use_curved_screen)
+    out_telemetry.status_message = use_cyl
         ? "Streaming Stereo Cylinder Layer to PICO Space Pro"
         : "Streaming Stereo Quad Layer to PICO Space Pro";
     return true;

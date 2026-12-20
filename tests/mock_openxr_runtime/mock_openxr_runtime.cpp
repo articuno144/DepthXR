@@ -674,6 +674,10 @@ XrResult XRAPI_CALL mock_xrEndFrame(XrSession, const XrFrameEndInfo* fei) {
     ID3D11Texture2D* left_tex = nullptr;
     ID3D11Texture2D* right_tex = nullptr;
     std::string layer_kind = "none";
+    float layer_width_m = 0.0f;
+    float layer_height_m = 0.0f;
+    float cylinder_radius_m = 0.0f;
+    float cylinder_central_angle = 0.0f;
 
     for (uint32_t i = 0; i < fei->layerCount; ++i) {
         const auto* base = fei->layers[i];
@@ -690,11 +694,17 @@ XrResult XRAPI_CALL mock_xrEndFrame(XrSession, const XrFrameEndInfo* fei) {
             sc_h = cyl->subImage.swapchain;
             vis = cyl->eyeVisibility;
             layer_kind = "XR_KHR_composition_layer_cylinder";
+            cylinder_radius_m = cyl->radius;
+            cylinder_central_angle = cyl->centralAngle;
+            layer_width_m = cyl->radius * cyl->centralAngle;
+            layer_height_m = (cyl->aspectRatio > 0.0f) ? (layer_width_m / cyl->aspectRatio) : 0.0f;
         } else if (base->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
             const auto* quad = reinterpret_cast<const XrCompositionLayerQuad*>(base);
             sc_h = quad->subImage.swapchain;
             vis = quad->eyeVisibility;
             layer_kind = "XrCompositionLayerQuad";
+            layer_width_m = quad->size.width;
+            layer_height_m = quad->size.height;
         }
 
         auto it = g_mock.swapchains.find(reinterpret_cast<uintptr_t>(sc_h));
@@ -734,6 +744,10 @@ XrResult XRAPI_CALL mock_xrEndFrame(XrSession, const XrFrameEndInfo* fei) {
                 g_mock.report_frames.push_back({
                     {"frame", g_mock.frames_ended},
                     {"layer_type", layer_kind},
+                    {"layer_width_m", layer_width_m},
+                    {"layer_height_m", layer_height_m},
+                    {"cylinder_radius_m", cylinder_radius_m},
+                    {"cylinder_central_angle", cylinder_central_angle},
                     {"width", wl},
                     {"height", hl},
                     {"left_png", fl},
