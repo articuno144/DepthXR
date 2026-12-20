@@ -369,7 +369,7 @@ public:
             std::fabs(settings.depth_lens_k1) > 0.0005f;
         const bool use_auto_align = settings.auto_depth_align && !has_manual_align;
 
-        if (use_auto_align && !aligner_.is_locked() && align_copy_pending_ &&
+        if (use_auto_align && align_copy_pending_ &&
             align_staging_ && next_frame >= align_copy_frame_ + 2)
         {
             D3D11_MAPPED_SUBRESOURCE amap{};
@@ -382,9 +382,10 @@ public:
                     amap.RowPitch, aspect);
                 ctx->Unmap(align_staging_.Get(), 0);
                 align_copy_pending_ = false;
-                if (rep.locked_now) {
+                if (rep.locked_now || rep.updated_now) {
                     char amsg[256] = {};
-                    std::snprintf(amsg, sizeof(amsg), "[DepthXR] Depth alignment locked: %s", aligner_.status_text().c_str());
+                    std::snprintf(amsg, sizeof(amsg), "[DepthXR] Depth alignment %s: %s",
+                        rep.locked_now ? "locked" : "updated", aligner_.status_text().c_str());
                     reshade::log::message(reshade::log::level::info, amsg);
                 }
             }
@@ -482,12 +483,10 @@ public:
             ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
             ctx->Dispatch(gx, gy, 1);
 
-            // Calibration-only Pass 5: 320x180 downsample for automatic Color-to-Depth UV alignment
-            // Dispatches at most once every 24 frames ONLY until 2 frames agree (~0.01 ms GPU, then 0 ms forever!)
-            if (use_auto_align && !aligner_.is_locked() && !align_copy_pending_ &&
+            if (use_auto_align && !align_copy_pending_ &&
                 has_valid_depth && depth.draw_calls >= 20 &&
                 cs_align_ && align_uav_ && align_staging_ &&
-                (last_align_dispatch_frame_ == 0 || next_frame >= last_align_dispatch_frame_ + 24))
+                aligner_.should_sample(next_frame, last_align_dispatch_frame_))
             {
                 ID3D11UnorderedAccessView* auav[1] = { align_uav_.Get() };
                 ctx->CSSetShader(cs_align_.Get(), nullptr, 0);

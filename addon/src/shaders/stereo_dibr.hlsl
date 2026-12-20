@@ -82,13 +82,23 @@ float LinearizeDepth(float rawZ)
     return saturate((linearEye - nearC) / max(farC - nearC, 1e-6f));
 }
 
+static const float kDisparityDepthOffset = 0.08f;
+
+float EncodeNormalizedDisparity(float linDepth01)
+{
+    const float invNear = 1.0f / kDisparityDepthOffset;
+    const float invFar  = 1.0f / (1.0f + kDisparityDepthOffset);
+    float d = saturate(linDepth01);
+    return saturate((1.0f / (d + kDisparityDepthOffset) - invFar) / (invNear - invFar));
+}
+
 float ComputeDisparityPx(float linDepth01, float widthF)
 {
     float d    = clamp(linDepth01, 0.001f, 1.0f);
     float conv = clamp(gConvergence, 0.05f, 0.95f);
 
-    float invD = 1.0f / (d + 0.08f);
-    float invC = 1.0f / (conv + 0.08f);
+    float invD = 1.0f / (d + kDisparityDepthOffset);
+    float invC = 1.0f / (conv + kDisparityDepthOffset);
     float rawParallax = (invC - invD) * 0.0055f * gSeparation;
 
     // Asymmetric comfort clamp: keep close-up foreground pop-out gentle (60% of maxPct)
@@ -477,12 +487,14 @@ void CS_StereoSynthesize(
             }
         }
 
-        bool depthCont = (abs(nextInfo.y - prevInfo.y) < gDepthEdgeThreshold);
+        float depthDiff = abs(nextInfo.y - prevInfo.y);
+        bool depthCont = (depthDiff < gDepthEdgeThreshold);
+        float maxContSpan = (depthDiff < 0.025f) ? 3.75f : 2.25f;
         bool prevCloser = (prevInfo.y <= nextInfo.y);
 
         // --- LEFT EYE (eyeSign = -1) ---
         float spanL = nextPL - prevPL;
-        if (depthCont && spanL > 0.0f && spanL <= 2.25f)
+        if (depthCont && spanL > 0.0f && spanL <= maxContSpan)
         {
             if (targetX >= prevPL - 0.002f && targetX <= nextPL + 0.002f)
             {
@@ -496,7 +508,7 @@ void CS_StereoSynthesize(
                 }
             }
         }
-        else if (!depthCont || spanL > 2.25f || spanL <= 0.0f)
+        else if (!depthCont || spanL > maxContSpan || spanL <= 0.0f)
         {
             // Discontinuity cliff: ONLY point-splat the FOREGROUND (closer) pixel!
             if (prevCloser)
@@ -521,7 +533,7 @@ void CS_StereoSynthesize(
 
         // --- RIGHT EYE (eyeSign = +1) ---
         float spanR = nextPR - prevPR;
-        if (depthCont && spanR > 0.0f && spanR <= 2.25f)
+        if (depthCont && spanR > 0.0f && spanR <= maxContSpan)
         {
             if (targetX >= prevPR - 0.002f && targetX <= nextPR + 0.002f)
             {
@@ -535,7 +547,7 @@ void CS_StereoSynthesize(
                 }
             }
         }
-        else if (!depthCont || spanR > 2.25f || spanR <= 0.0f)
+        else if (!depthCont || spanR > maxContSpan || spanR <= 0.0f)
         {
             if (prevCloser)
             {
@@ -1146,14 +1158,6 @@ void CS_DesktopPreview(uint3 dtid : SV_DispatchThreadID)
     gDesktopOut[dtid.xy] = float4(saturate(outRgb), 1.0f);
 }
 
-// ============================================================================
-// Pass 5 (Calibration-Only): 320x180 Downsample for Automatic Depth-to-Color Alignment
-// ============================================================================
-// Dispatched ONLY during initial 2-frame auto-calibration (~0.01 ms) and never again once locked.
-// Inputs:  t0 = raw hardware depth buffer (Texture2D<float>)
-//          t1 = source game color (Texture2D<float4>)
-// Output:  u0 = RWTexture2D<float2> (R = luma, G = raw linearized depth [0..1] in viewport space)
-
 RWTexture2D<float2> gAlignDownOut : register(u0);
 
 [numthreads(8, 8, 1)]
@@ -1168,14 +1172,11 @@ void CS_DownsampleAlign(uint3 dtid : SV_DispatchThreadID)
     float3 col = SoftTonemapSDR(gPrepColorTex.SampleLevel(gLinearClamp, uv, 0).rgb);
     float luma = saturate(dot(col, float3(0.299f, 0.587f, 0.114f)));
 
-    // Use a small 3-tap box average of raw depth to suppress single-pixel sub-pixel aliasing
     float2 texel = float2(1.0f / float(kAlignW), 1.0f / float(kAlignH));
     float d0 = LinearizeDepth(SampleRawDepthViewportOnly(uv));
     float d1 = LinearizeDepth(SampleRawDepthViewportOnly(uv + float2(texel.x * 0.35f, 0.0f)));
     float d2 = LinearizeDepth(SampleRawDepthViewportOnly(uv - float2(texel.x * 0.35f, 0.0f)));
     float dLin = saturate((d0 * 2.0f + d1 + d2) * 0.25f);
-    // Invert so near = bright, far = dark with gentle gamma for balanced edge contrast
-    float dVis = pow(1.0f - dLin, 0.7f);
 
-    gAlignDownOut[dtid.xy] = float2(luma, dVis);
+    gAlignDownOut[dtid.xy] = float2(luma, EncodeNormalizedDisparity(dLin));
 }

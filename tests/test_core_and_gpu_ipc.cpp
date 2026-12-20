@@ -833,6 +833,177 @@ void test_auto_depth_aligner_and_lens_distortion() {
                     std::fabs(p.lens_k1) < 0.02f,
             "Auto DepthAligner accurately recovers pure uniform overscan scale");
     }
+
+    {
+        auto [luma_title, depth_title] = make_pair(0.892f, 0.076f);
+        auto [luma_game, depth_game]   = make_pair(0.942f, 0.058f);
+        depthxr::DepthAligner aligner;
+        aligner.analyze_float_planes(luma_title.data(), depth_title.data(), W, H, aspect);
+        aligner.analyze_float_planes(luma_title.data(), depth_title.data(), W, H, aspect);
+        EXPECT_TRUE(aligner.state() == depthxr::DepthAlignState::LockedCorrected &&
+                    std::fabs(aligner.params().scale_x - 0.892f) < 0.02f,
+            "Dynamic lens test initial lock on Title FOV (0.892/+0.076)");
+
+        for (int f = 0; f < 3; ++f) {
+            aligner.analyze_float_planes(luma_game.data(), depth_game.data(), W, H, aspect);
+        }
+        const auto& p = aligner.params();
+        std::printf("  DepthAligner [Dynamic FOV 0.892/+0.076 -> 0.942/+0.058]: tracked scale=%.4f k1=%+.4f status='%s'\n",
+            p.scale_x, p.lens_k1, aligner.status_text().c_str());
+        EXPECT_TRUE(std::fabs(p.scale_x - 0.942f) < 0.015f &&
+                    std::fabs(p.lens_k1 - 0.058f) < 0.020f,
+            "Auto DepthAligner continuously tracks dynamic camera FOV lens changes after initial lock");
+    }
+
+    {
+        const float gt_s = 0.922f;
+        const float gt_k1 = 0.055f;
+        auto eval_sparse = [](float u, float v) -> std::pair<float, float> {
+            const float horizon = 0.38f + 0.06f * std::sin(u * 9.0f);
+            if (std::fabs(u - 0.36f) < 0.022f && v > 0.52f && v < 0.76f) {
+                return { 0.24f, 0.95f };
+            }
+            if (v > horizon) {
+                return { 0.62f, 0.72f };
+            }
+            return { 0.90f, 0.04f };
+        };
+
+        std::vector<float> luma(W * H), depth(W * H);
+        for (uint32_t y = 0; y < H; ++y) {
+            const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(H);
+            const float dy = 2.0f * v - 1.0f;
+            const float dy_iso = dy / aspect;
+            for (uint32_t x = 0; x < W; ++x) {
+                const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(W);
+                const float dx = 2.0f * u - 1.0f;
+                const float r2 = dx * dx + dy_iso * dy_iso;
+                const float u_src = std::clamp(0.5f + 0.5f * dx * (gt_s + gt_k1 * r2), 0.0f, 1.0f);
+                const float v_src = std::clamp(0.5f + 0.5f * dy * (gt_s + gt_k1 * r2), 0.0f, 1.0f);
+                float lum = eval_sparse(u_src, v_src).first;
+                const bool hud_box =
+                    (u > 0.44f && u < 0.56f && v > 0.42f && v < 0.58f) &&
+                    (u < 0.45f || u > 0.55f || v < 0.435f || v > 0.565f);
+                if (hud_box) {
+                    lum = 0.98f;
+                }
+                luma[y * W + x] = lum;
+                depth[y * W + x] = eval_sparse(u, v).second;
+            }
+        }
+
+        depthxr::DepthAligner aligner;
+        aligner.analyze_float_planes(luma.data(), depth.data(), W, H, aspect);
+        aligner.analyze_float_planes(luma.data(), depth.data(), W, H, aspect);
+        const auto& p = aligner.params();
+        std::printf("  DepthAligner [Sparse+HUD 0.922/+0.055]: detected scale=%.4f k1=%+.4f status='%s'\n",
+            p.scale_x, p.lens_k1, aligner.status_text().c_str());
+        EXPECT_TRUE(aligner.state() == depthxr::DepthAlignState::LockedCorrected &&
+                    p.lens_k1 > 0.025f &&
+                    std::fabs(p.scale_x - gt_s) < 0.025f,
+            "Auto DepthAligner resists HUD edge noise and unphysical negative-k1 drift on sparse scenes");
+    }
+
+    {
+        ComPtr<ID3D11Device> dev;
+        ComPtr<ID3D11DeviceContext> ctx;
+        const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+        if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2, D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
+            ComPtr<ID3DBlob> blob, err;
+            const bool compiled = SUCCEEDED(D3DCompile(
+                depthxr::kStereoDibrHlslSource, std::strlen(depthxr::kStereoDibrHlslSource),
+                "stereo_dibr.hlsl", nullptr, nullptr, "CS_DownsampleAlign", "cs_5_0",
+                D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err));
+            ComPtr<ID3D11ComputeShader> cs_align;
+            if (compiled) dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &cs_align);
+
+            auto lin_to_std_z = [](float lin) -> float {
+                const float n = 0.1f, f = 100.0f;
+                const float ez = n + lin * (f - n);
+                return (f * (ez - n)) / (ez * (f - n));
+            };
+            const float z_char = lin_to_std_z(0.010f);
+            const float z_sand = lin_to_std_z(0.025f);
+
+            std::vector<uint32_t> col_data(W * H, 0xFF80A0C0u);
+            std::vector<float> dep_data(W * H, z_sand);
+            for (uint32_t y = 60; y < 120; ++y) {
+                for (uint32_t x = 130; x < 190; ++x) {
+                    dep_data[y * W + x] = z_char;
+                }
+            }
+
+            D3D11_TEXTURE2D_DESC cd{ W, H, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+            D3D11_TEXTURE2D_DESC dd{ W, H, 1, 1, DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+            D3D11_TEXTURE2D_DESC od{ W, H, 1, 1, DXGI_FORMAT_R8G8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, 0 };
+            D3D11_TEXTURE2D_DESC sd{ W, H, 1, 1, DXGI_FORMAT_R8G8_UNORM, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0 };
+            D3D11_SUBRESOURCE_DATA cinit{ col_data.data(), W * 4, 0 };
+            D3D11_SUBRESOURCE_DATA dinit{ dep_data.data(), W * 4, 0 };
+            ComPtr<ID3D11Texture2D> ctex, dtex, otex, stex;
+            ComPtr<ID3D11ShaderResourceView> csrv, dsrv;
+            ComPtr<ID3D11UnorderedAccessView> ouav;
+            dev->CreateTexture2D(&cd, &cinit, &ctex);
+            dev->CreateTexture2D(&dd, &dinit, &dtex);
+            dev->CreateTexture2D(&od, nullptr, &otex);
+            dev->CreateTexture2D(&sd, nullptr, &stex);
+            dev->CreateShaderResourceView(ctex.Get(), nullptr, &csrv);
+            dev->CreateShaderResourceView(dtex.Get(), nullptr, &dsrv);
+            dev->CreateUnorderedAccessView(otex.Get(), nullptr, &ouav);
+
+            struct CB {
+                uint32_t cs[2]; uint32_t ds[2]; uint32_t os[2];
+                float sep, conv, max_pct, near_p, far_p, inp, temp, edge_th, hud_th, hud_off;
+                float hx, hy, mps; int32_t dil;
+                uint32_t revz, logd, flipy, hudp, valid, hist, prev, fidx;
+                float vp_ox, vp_oy, vp_sx, vp_sy;
+                float al_sx, al_sy, al_ox, al_oy;
+                float lens_k1, pad0, pad1, pad2;
+            } cb_data = {
+                {W, H}, {W, H}, {W, H},
+                2.0f, 0.35f, 3.0f, 0.1f, 100.0f, 0.95f, 0.0f, 0.08f, 0.0025f, 0.0f,
+                0.0f, 0.0f, 0.0f, 2,
+                0u, 0u, 0u, 1u, 1u, 0u, 0u, 1u,
+                0.0f, 0.0f, 1.0f, 1.0f,
+                1.0f, 1.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 0.0f, 0.0f
+            };
+            D3D11_BUFFER_DESC cbd{ sizeof(CB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+            D3D11_SUBRESOURCE_DATA cbinit{ &cb_data, 0, 0 };
+            ComPtr<ID3D11Buffer> cb;
+            dev->CreateBuffer(&cbd, &cbinit, &cb);
+            D3D11_SAMPLER_DESC smpd{};
+            smpd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+            smpd.AddressU = smpd.AddressV = smpd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+            ComPtr<ID3D11SamplerState> samp;
+            dev->CreateSamplerState(&smpd, &samp);
+
+            ID3D11Buffer* cbs[1] = { cb.Get() };
+            ID3D11SamplerState* samps[1] = { samp.Get() };
+            ID3D11ShaderResourceView* srvs[2] = { dsrv.Get(), csrv.Get() };
+            ID3D11UnorderedAccessView* uavs[1] = { ouav.Get() };
+            ctx->CSSetConstantBuffers(0, 1, cbs);
+            ctx->CSSetSamplers(0, 1, samps);
+            ctx->CSSetShader(cs_align.Get(), nullptr, 0);
+            ctx->CSSetShaderResources(0, 2, srvs);
+            ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+            ctx->Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1);
+            ctx->CopyResource(stex.Get(), otex.Get());
+
+            D3D11_MAPPED_SUBRESOURCE map{};
+            int g_char = 0, g_sand = 0;
+            if (SUCCEEDED(ctx->Map(stex.Get(), 0, D3D11_MAP_READ, 0, &map))) {
+                const auto* base = static_cast<const uint8_t*>(map.pData);
+                g_char = base[90 * map.RowPitch + 160 * 2 + 1];
+                g_sand = base[90 * map.RowPitch + 40 * 2 + 1];
+                ctx->Unmap(stex.Get(), 0);
+            }
+            const int delta = g_char - g_sand;
+            std::printf("  CS_DownsampleAlign foreground contrast: char=%d/255 sand=%d/255 delta=%d/255\n",
+                g_char, g_sand, delta);
+            EXPECT_TRUE(delta >= 20,
+                "CS_DownsampleAlign disparity-space encoding preserves >=20/255 contrast for foreground characters");
+        }
+    }
 }
 
 } // namespace

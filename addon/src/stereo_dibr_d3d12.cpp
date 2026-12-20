@@ -452,7 +452,7 @@ public:
             std::fabs(settings.depth_lens_k1) > 0.0005f;
         const bool use_auto_align = settings.auto_depth_align && !has_manual_align;
 
-        if (use_auto_align && !aligner_.is_locked() && align_copy_pending_ &&
+        if (use_auto_align && align_copy_pending_ &&
             align_readback_ && shared_fence_ && shared_fence_->GetCompletedValue() >= align_copy_frame_)
         {
             void* mapped_rb = nullptr;
@@ -465,9 +465,10 @@ public:
                     align_footprint_.Footprint.RowPitch, aspect);
                 D3D12_RANGE wr{ 0, 0 };
                 align_readback_->Unmap(0, &wr);
-                if (rep.locked_now) {
+                if (rep.locked_now || rep.updated_now) {
                     char amsg[256] = {};
-                    std::snprintf(amsg, sizeof(amsg), "[DepthXR] Depth alignment locked: %s", aligner_.status_text().c_str());
+                    std::snprintf(amsg, sizeof(amsg), "[DepthXR] Depth alignment %s: %s",
+                        rep.locked_now ? "locked" : "updated", aligner_.status_text().c_str());
                     reshade::log::message(reshade::log::level::info, amsg);
                 }
             }
@@ -578,11 +579,10 @@ public:
         cmd_list_->SetComputeRootDescriptorTable(2, gpu_desc(2));
         cmd_list_->Dispatch(gx, gy, 1);
 
-        // Calibration-only Pass 5: 320x180 downsample for automatic Color-to-Depth alignment
-        if (use_auto_align && !aligner_.is_locked() && !align_copy_pending_ &&
+        if (use_auto_align && !align_copy_pending_ &&
             has_valid_depth && depth.draw_calls >= 20 &&
             pso_align_ && align_tex_ && align_readback_ &&
-            (last_align_dispatch_frame_ == 0 || next_frame >= last_align_dispatch_frame_ + 24))
+            aligner_.should_sample(next_frame, last_align_dispatch_frame_))
         {
             cmd_list_->SetPipelineState(pso_align_.Get());
             cmd_list_->SetComputeRootDescriptorTable(1, gpu_desc(0));
