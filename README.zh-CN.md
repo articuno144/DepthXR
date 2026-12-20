@@ -213,4 +213,4 @@ DepthXR 基于 ReShade Add-on API（`dxgi.dll` 代理 + `DepthXR.addon64`）读�
 
 ## 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源。第三方依赖版权声明见 [LICENSE](LICENSE)。
+本项目基于 [MIT License](LICENSE) 开源。第三方依赖版权声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

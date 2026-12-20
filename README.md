@@ -223,4 +223,4 @@ If DepthXR is useful to you, you can support ongoing development here.
 
 ## License
 
-Licensed under the [MIT License](LICENSE). See `LICENSE` for third-party attribution notices.
+Licensed under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party attribution notices.

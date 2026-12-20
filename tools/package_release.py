@@ -40,7 +40,7 @@ def package_release(version: str, out_dir: Path) -> Path:
         zf.write(addon_bin, f"{root_prefix}/bin/DepthXR.addon64")
         zf.write(host_bin, f"{root_prefix}/bin/DepthXRHost.exe")
 
-        for doc in ("README.md", "README.zh-CN.md", "LICENSE", "CHANGELOG.md"):
+        for doc in ("README.md", "README.zh-CN.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md"):
             p = REPO_ROOT / doc
             if p.exists():
                 zf.write(p, f"{root_prefix}/{doc}")
