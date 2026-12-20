@@ -242,7 +242,7 @@ int main(int argc, char** argv) {
         return ok ? 0 : 1;
     }
 
-    HANDLE single_instance_mtx = CreateMutexW(nullptr, FALSE, L"Local\\DepthXR_Host_SingleInstance_v1");
+    HANDLE single_instance_mtx = CreateMutexW(nullptr, FALSE, depthxr::kHostSingleInstanceMutexName);
     if (single_instance_mtx && GetLastError() == ERROR_ALREADY_EXISTS) {
         std::printf("[DepthXRHost] Another DepthXRHost instance is already running. Exiting cleanly.\n");
         CloseHandle(single_instance_mtx);
@@ -416,7 +416,7 @@ int main(int argc, char** argv) {
                     depthxr::HeadsetTelemetry idle_t{};
                     idle_t.connected = false;
                     idle_t.status_message = "Standby - headset free";
-                    consumer.publish_host_telemetry(backend->display_name(), idle_t, submitted_frames);
+                    consumer.publish_host_telemetry(backend->display_name(), idle_t);
                     std::printf("[DepthXRHost] %s -> released VR headset (back to PICO desktop/passthrough).\n",
                         producer_alive ? "Stereo paused" : "Game closed");
                     std::fflush(stdout);
@@ -434,7 +434,7 @@ int main(int argc, char** argv) {
                     depthxr::HeadsetTelemetry standby_t{};
                     standby_t.connected = false;
                     standby_t.status_message = "Standby - launch any DepthXR game to enter 3D automatically";
-                    consumer.publish_host_telemetry(backend->display_name(), standby_t, submitted_frames);
+                    consumer.publish_host_telemetry(backend->display_name(), standby_t);
                 }
                 if (!logged_standby) {
                     logged_standby = true;
@@ -485,7 +485,7 @@ int main(int argc, char** argv) {
                         depthxr::HeadsetTelemetry t{};
                         t.connected = false;
                         t.status_message = err;
-                        consumer.publish_host_telemetry(backend->display_name(), t, submitted_frames);
+                        consumer.publish_host_telemetry(backend->display_name(), t);
                         if (consecutive_init_failures == 1 || std::chrono::duration<double>(now_tp - last_log_tp).count() >= 4.0) {
                             last_log_tp = now_tp;
                             std::printf("[DepthXRHost] Waiting for headset runtime: %s\n", err.c_str());
@@ -534,7 +534,7 @@ int main(int argc, char** argv) {
                         submitted_depth_frames += 1;
                     }
                 }
-                consumer.publish_host_telemetry(backend->display_name(), telemetry, submitted_frames);
+                consumer.publish_host_telemetry(backend->display_name(), telemetry);
 
                 if (std::chrono::duration<double>(now_tp - last_log_tp).count() >= 2.0) {
                     last_log_tp = now_tp;
@@ -545,7 +545,7 @@ int main(int argc, char** argv) {
                             game.api == depthxr::GraphicsApi::D3D12 ? "D3D12" : "D3D11",
                             frame.width, frame.height,
                             game.has_valid_depth ? game.depth_status.c_str() : "NONE",
-                            game.game_fps, game.addon_gpu_ms,
+                            game.game_fps, game.addon_cpu_ms,
                             telemetry.frame_time_ms,
                             telemetry.session_active ? "XR ACTIVE" : "XR WAIT",
                             static_cast<unsigned long long>(submitted_frames),

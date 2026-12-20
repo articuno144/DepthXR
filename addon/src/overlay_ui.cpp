@@ -29,20 +29,20 @@ void draw_depthxr_overlay(AddonUiState& state) {
     float head_x = 0.0f, head_y = 0.0f, head_z = 0.0f;
 
     if (state.ipc_shm) {
-        const uint64_t hb = state.ipc_shm->host.host_heartbeat_ms.load(std::memory_order_acquire);
-        const uint64_t now = now_ms();
-        host_alive = (hb > 0 && now >= hb && (now - hb) < 2000);
+        const auto& host = state.ipc_shm->host;
+        host_alive = speaks_this_protocol(host) &&
+                     heartbeat_is_fresh(host.host_heartbeat_ms.load(std::memory_order_acquire), now_ms());
         if (host_alive) {
-            headset_connected = state.ipc_shm->host.headset_connected.load(std::memory_order_acquire) != 0;
-            backend_name = state.ipc_shm->host.backend_name;
-            runtime_name = state.ipc_shm->host.runtime_name;
-            host_status = state.ipc_shm->host.status_message;
-            xr_fps = state.ipc_shm->host.xr_fps;
-            xr_ms = state.ipc_shm->host.xr_frame_time_ms;
-            ipd_mm = state.ipc_shm->host.measured_ipd_mm;
-            head_x = state.ipc_shm->host.head_offset_m[0];
-            head_y = state.ipc_shm->host.head_offset_m[1];
-            head_z = state.ipc_shm->host.head_offset_m[2];
+            headset_connected = host.headset_connected.load(std::memory_order_acquire) != 0;
+            backend_name = read_cstr(host.backend_name);
+            runtime_name = read_cstr(host.runtime_name);
+            host_status = read_cstr(host.status_message);
+            xr_fps = host.xr_fps;
+            xr_ms = host.xr_frame_time_ms;
+            ipd_mm = host.measured_ipd_mm;
+            head_x = host.head_offset_m[0];
+            head_y = host.head_offset_m[1];
+            head_z = host.head_offset_m[2];
         }
     }
 
@@ -52,6 +52,11 @@ void draw_depthxr_overlay(AddonUiState& state) {
             xr_fps, xr_ms, ipd_mm, head_x, head_y, head_z);
     } else if (host_alive) {
         ImGui::TextColored(ImVec4(1.0f, 0.80f, 0.25f, 1.0f), "[HOST RUNNING - WAITING FOR HEADSET] %s", host_status.c_str());
+    } else if (state.unresponsive_host_running) {
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f),
+            "[HOST NOT ANSWERING] A DepthXRHost.exe is running but does not answer.");
+        ImGui::TextWrapped("If this does not clear within a few seconds, that host comes from another DepthXR release. "
+                           "Close it, then press F12 to start the one that belongs to this add-on.");
     } else {
         ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "[HOST OFFLINE] %s", host_status.c_str());
         ImGui::SameLine();
@@ -60,10 +65,10 @@ void draw_depthxr_overlay(AddonUiState& state) {
         }
     }
 
-    ImGui::Text("Game API: %s | Stereo Eye: %ux%u | Add-on GPU: %.2f ms | Game: %.1f FPS | Published: %llu",
+    ImGui::Text("Game API: %s | Stereo Eye: %ux%u | Add-on CPU: %.2f ms | Game: %.1f FPS | Published: %llu",
         state.active_api_name.c_str(),
         state.eye_width, state.eye_height,
-        state.addon_gpu_ms, state.game_fps,
+        state.addon_cpu_ms, state.game_fps,
         static_cast<unsigned long long>(state.published_frames));
 
     if (state.has_valid_depth) {

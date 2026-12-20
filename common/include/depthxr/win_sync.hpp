@@ -8,17 +8,14 @@
 #endif
 #include <Windows.h>
 
-#include <chrono>
 #include <cstdint>
-#include <cstring>
 #include <string>
 
 namespace depthxr {
 
+// Heartbeats cross process boundaries, so they need a clock every process reads the same way.
 inline uint64_t now_ms() noexcept {
-    using namespace std::chrono;
-    return static_cast<uint64_t>(
-        duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+    return GetTickCount64();
 }
 
 class UniqueHandle {
@@ -67,7 +64,8 @@ public:
     SharedMemoryMapping(const SharedMemoryMapping&) = delete;
     SharedMemoryMapping& operator=(const SharedMemoryMapping&) = delete;
 
-    bool create_or_open(const wchar_t* name, bool* out_created_new = nullptr) noexcept {
+    // A new page-file mapping starts zero-filled.
+    bool create_or_open(const wchar_t* name) noexcept {
         close();
         HANDLE h = CreateFileMappingW(
             INVALID_HANDLE_VALUE,
@@ -78,17 +76,10 @@ public:
             name);
         if (!h) return false;
 
-        const bool existed = (GetLastError() == ERROR_ALREADY_EXISTS);
-        if (out_created_new) *out_created_new = !existed;
-
         void* ptr = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(T));
         if (!ptr) {
             CloseHandle(h);
             return false;
-        }
-
-        if (!existed) {
-            std::memset(ptr, 0, sizeof(T));
         }
 
         mapping_.reset(h);
@@ -150,13 +141,43 @@ inline bool duplicate_handle_from_process(
     return true;
 }
 
+inline std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+inline std::string wide_to_utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string s(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+inline std::wstring get_current_exe_path() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) return {};
+        if (len < buf.size()) {
+            buf.resize(len);
+            return buf;
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
+
+// UTF-8, for display and for the shared-memory block.
 inline std::string get_current_exe_filename() {
-    char buf[MAX_PATH] = {};
-    const DWORD len = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-    if (len == 0) return "unknown.exe";
-    std::string full(buf, len);
-    const size_t slash = full.find_last_of("\\/");
-    return (slash != std::string::npos) ? full.substr(slash + 1) : full;
+    const std::wstring full = get_current_exe_path();
+    if (full.empty()) return "unknown.exe";
+    const size_t slash = full.find_last_of(L"\\/");
+    return wide_to_utf8((slash != std::wstring::npos) ? full.substr(slash + 1) : full);
 }
 
 }

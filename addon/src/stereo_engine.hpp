@@ -61,17 +61,17 @@ struct StereoPublishInfo {
     uint64_t fence_handle = 0;
     uint32_t eye_width = 0;
     uint32_t eye_height = 0;
-    uint32_t dxgi_format = 0;
     uint32_t adapter_luid_low = 0;
     int32_t  adapter_luid_high = 0;
     GraphicsApi api = GraphicsApi::Unknown;
-    bool resources_recreated = false;
+    // Counts how often the shared textures were created. A new value means new handles.
+    uint32_t texture_epoch = 0;
+    uint64_t first_frame_index = 0;
 };
 
 struct StereoFrameResult {
     uint64_t published_frame_index = 0;
-    uint32_t published_slot = 0;
-    float gpu_submit_ms = 0.0f;
+    float cpu_ms = 0.0f;
     bool ok = false;
 };
 

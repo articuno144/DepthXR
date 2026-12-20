@@ -206,8 +206,7 @@ public:
         const uint32_t out_w = std::max<uint32_t>(64u, static_cast<uint32_t>(bb_desc.Width * scale) & ~1u);
         const uint32_t out_h = std::max<uint32_t>(64u, static_cast<uint32_t>(bb_desc.Height * scale) & ~1u);
 
-        bool recreated = false;
-        if (!ensure_color_and_output_resources(bb_desc.Width, bb_desc.Height, bb_desc.Format, out_w, out_h, recreated)) {
+        if (!ensure_color_and_output_resources(bb_desc.Width, bb_desc.Height, bb_desc.Format, out_w, out_h)) {
             return res;
         }
 
@@ -406,13 +405,12 @@ public:
 
         populate_publish_info(
             out_pub, GraphicsApi::D3D11, luid_low_, luid_high_, out_w, out_h,
-            shared_left_handles_, shared_right_handles_, fence_handle_, recreated);
+            shared_left_handles_, shared_right_handles_, fence_handle_, texture_epoch_, first_frame_);
 
         auto t1 = std::chrono::steady_clock::now();
         res.ok = true;
         res.published_frame_index = next_frame;
-        res.published_slot = slot;
-        res.gpu_submit_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
+        res.cpu_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
         return res;
     }
 
@@ -485,7 +483,7 @@ private:
 
     bool ensure_color_and_output_resources(
         uint32_t color_w, uint32_t color_h, DXGI_FORMAT color_fmt,
-        uint32_t out_w, uint32_t out_h, bool& out_recreated)
+        uint32_t out_w, uint32_t out_h)
     {
         if (color_copy_ && color_w_ == color_w && color_h_ == color_h &&
             color_fmt_ == color_fmt && out_w_ == out_w && out_h_ == out_h) {
@@ -576,7 +574,8 @@ private:
         aligner_.reset();
         align_copy_pending_ = false;
         last_align_dispatch_frame_ = 0;
-        out_recreated = true;
+        texture_epoch_ += 1;
+        first_frame_ = frame_counter_ + 1;
         return true;
     }
 
@@ -712,6 +711,8 @@ private:
     DXGI_FORMAT color_fmt_ = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT depth_fmt_ = DXGI_FORMAT_UNKNOWN;
     uint64_t frame_counter_ = 0;
+    uint32_t texture_epoch_ = 0;
+    uint64_t first_frame_ = 0;
     bool has_history_ = false;
 };
 

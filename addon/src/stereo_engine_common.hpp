@@ -217,20 +217,21 @@ inline void populate_publish_info(
     const UniqueHandle (&left_handles)[kRingSlots],
     const UniqueHandle (&right_handles)[kRingSlots],
     const UniqueHandle& fence_handle,
-    bool recreated) noexcept
+    uint32_t texture_epoch,
+    uint64_t first_frame_index) noexcept
 {
     out_pub.api = api;
     out_pub.adapter_luid_low = luid_low;
     out_pub.adapter_luid_high = luid_high;
     out_pub.eye_width = out_w;
     out_pub.eye_height = out_h;
-    out_pub.dxgi_format = static_cast<uint32_t>(DXGI_FORMAT_R8G8B8A8_UNORM);
     for (uint32_t i = 0; i < kRingSlots; ++i) {
         out_pub.left_handles[i] = reinterpret_cast<uint64_t>(left_handles[i].get());
         out_pub.right_handles[i] = reinterpret_cast<uint64_t>(right_handles[i].get());
     }
     out_pub.fence_handle = reinterpret_cast<uint64_t>(fence_handle.get());
-    out_pub.resources_recreated = recreated;
+    out_pub.texture_epoch = texture_epoch;
+    out_pub.first_frame_index = first_frame_index;
 }
 
 }

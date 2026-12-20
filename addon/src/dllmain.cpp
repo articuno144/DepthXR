@@ -42,6 +42,7 @@ struct AddonGlobalState {
     std::string last_depth_summary = "Initializing...";
 
     uint32_t generation = 0;
+    uint32_t announced_texture_epoch = 0;
     uint32_t eye_width = 0;
     uint32_t eye_height = 0;
     uint64_t published_frames = 0;
@@ -52,7 +53,8 @@ struct AddonGlobalState {
     std::string last_logged_depth_sig;
     bool host_auto_launch_attempted = false;
     bool was_headset_connected = false;
-    float addon_gpu_ms = 0.0f;
+    bool was_streaming = true;
+    float addon_cpu_ms = 0.0f;
     float game_fps = 0.0f;
     std::chrono::steady_clock::time_point last_frame_tp = std::chrono::steady_clock::now();
     std::string toast_message;
@@ -67,35 +69,31 @@ void set_toast(const std::string& msg, float seconds = 3.5f) {
         std::chrono::milliseconds(static_cast<int>(seconds * 1000.0f));
 }
 
-std::wstring utf8_to_wide(const std::string& s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
-    return w;
-}
-
 bool file_exists_w(const std::wstring& path) {
     if (path.empty()) return false;
     const DWORD attrs = GetFileAttributesW(path.c_str());
     return (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY));
 }
 
-bool is_host_running() {
-    if (g_state.ipc) {
-        const uint64_t hb = g_state.ipc.get()->host.host_heartbeat_ms.load(std::memory_order_acquire);
-        const uint64_t now = now_ms();
-        if (hb > 0 && now >= hb && (now - hb) < 3000) {
-            return true;
-        }
-    }
-    HANDLE h_mtx = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\DepthXR_Host_SingleInstance_v1");
+bool host_is_responding() {
+    if (!g_state.ipc) return false;
+    const auto& host = g_state.ipc.get()->host;
+    return speaks_this_protocol(host) &&
+           heartbeat_is_fresh(host.host_heartbeat_ms.load(std::memory_order_acquire), now_ms());
+}
+
+bool host_process_exists() {
+    HANDLE h_mtx = OpenMutexW(SYNCHRONIZE, FALSE, kHostSingleInstanceMutexName);
     if (h_mtx != nullptr) {
         CloseHandle(h_mtx);
         return true;
     }
-    return false;
+    // An elevated host owns a mutex this process may not open.
+    return GetLastError() == ERROR_ACCESS_DENIED;
+}
+
+bool is_host_running() {
+    return host_is_responding() || host_process_exists();
 }
 
 std::wstring resolve_host_exe_path() {
@@ -191,12 +189,97 @@ void request_reconnect_or_launch_host(const char* toast_text) {
     }
 }
 
-void clear_ipc_producer_state() noexcept {
-    if (!g_state.ipc) return;
+bool owns_producer_slot() noexcept {
+    return g_state.ipc &&
+           g_state.ipc.get()->addon.producer_pid.load(std::memory_order_acquire) == GetCurrentProcessId();
+}
+
+// Another process that loads this add-on (a launcher, a second game) must not disturb the one
+// that is streaming, so the slot only changes hands once its owner has gone quiet.
+bool claim_producer_slot() noexcept {
+    if (!g_state.ipc) return false;
+    auto& a = g_state.ipc.get()->addon;
+    const uint32_t self = GetCurrentProcessId();
+    uint32_t owner = a.producer_pid.load(std::memory_order_acquire);
+    if (owner == self) return true;
+    if (owner != 0 && heartbeat_is_fresh(a.producer_heartbeat_ms.load(std::memory_order_acquire), now_ms())) {
+        return false;
+    }
+    if (!a.producer_pid.compare_exchange_strong(owner, self, std::memory_order_acq_rel)) {
+        return false;
+    }
+    a.producer_heartbeat_ms.store(now_ms(), std::memory_order_release);
+    a.generation.store(0, std::memory_order_release);
+    return true;
+}
+
+// The shared texture handles die with the engine, so the host has to stop using them first.
+void retire_published_frames() noexcept {
+    if (!owns_producer_slot()) return;
     auto& a = g_state.ipc.get()->addon;
     a.stereo_active.store(0, std::memory_order_release);
+    a.generation.store(0, std::memory_order_release);
+}
+
+void release_producer_slot() noexcept {
+    if (!owns_producer_slot()) return;
+    retire_published_frames();
+    auto& a = g_state.ipc.get()->addon;
     a.producer_heartbeat_ms.store(0, std::memory_order_release);
-    a.producer_pid.store(0, std::memory_order_release);
+    uint32_t self = GetCurrentProcessId();
+    a.producer_pid.compare_exchange_strong(self, 0, std::memory_order_acq_rel);
+}
+
+void publish_frame(
+    const StereoPublishInfo& pub,
+    const StereoFrameResult& res,
+    const std::string& depth_status)
+{
+    auto& a = g_state.ipc.get()->addon;
+
+    const bool announce =
+        pub.texture_epoch != g_state.announced_texture_epoch ||
+        a.generation.load(std::memory_order_acquire) != g_state.generation;
+    if (announce) {
+        a.generation.store(0, std::memory_order_release);
+        a.magic = kIpcMagic;
+        a.protocol_version = kIpcProtocolVersion;
+        a.graphics_api = static_cast<uint32_t>(pub.api);
+        a.adapter_luid_low = pub.adapter_luid_low;
+        a.adapter_luid_high = pub.adapter_luid_high;
+        for (uint32_t i = 0; i < kRingSlots; ++i) {
+            a.left_tex_handles[i] = pub.left_handles[i];
+            a.right_tex_handles[i] = pub.right_handles[i];
+        }
+        a.fence_handle = pub.fence_handle;
+        a.first_frame_index = pub.first_frame_index;
+        copy_cstr(a.game_exe_name, sizeof(a.game_exe_name), g_state.game_exe_name.c_str());
+        g_state.announced_texture_epoch = pub.texture_epoch;
+        if (++g_state.generation == 0) {
+            g_state.generation = 1;
+        }
+    }
+
+    a.screen_distance_m = g_state.settings.screen_distance_m;
+    a.screen_width_m = g_state.settings.screen_width_m;
+    a.screen_height_offset_m = g_state.settings.screen_height_offset_m;
+    a.screen_curve_radius_m = g_state.settings.screen_curve_radius_m;
+    a.use_curved_screen = g_state.settings.use_curved_screen ? 1u : 0u;
+    a.xr_flip_x = static_cast<int32_t>(g_state.settings.xr_flip_x);
+    a.xr_flip_y = static_cast<int32_t>(g_state.settings.xr_flip_y);
+    a.xr_swap_eyes = g_state.settings.xr_swap_eyes ? 1u : 0u;
+
+    a.has_valid_depth = g_state.has_valid_depth ? 1u : 0u;
+    a.addon_cpu_ms = g_state.addon_cpu_ms;
+    a.game_fps = g_state.game_fps;
+    copy_cstr(a.depth_status_text, sizeof(a.depth_status_text), depth_status.c_str());
+
+    a.stereo_active.store(1u, std::memory_order_relaxed);
+    a.producer_heartbeat_ms.store(now_ms(), std::memory_order_relaxed);
+    a.latest_frame_index.store(res.published_frame_index, std::memory_order_release);
+    if (announce) {
+        a.generation.store(g_state.generation, std::memory_order_release);
+    }
 }
 
 const char* api_to_string(device_api api) {
@@ -238,14 +321,8 @@ void init_ipc_and_profile() {
         }
     }
 
-    bool created = false;
-    if (g_state.ipc.create_or_open(kIpcSharedMemoryName, &created)) {
-        auto* shm = g_state.ipc.get();
-        shm->addon.magic = kIpcMagic;
-        shm->addon.protocol_version = kIpcProtocolVersion;
-        shm->addon.producer_pid.store(GetCurrentProcessId(), std::memory_order_release);
-        copy_cstr(shm->addon.game_exe_name, sizeof(shm->addon.game_exe_name), g_state.game_exe_name.c_str());
-        reshade::log::message(reshade::log::level::info, "[DepthXR] Shared memory IPC ready (Local\\DepthXR_IPC_v1).");
+    if (g_state.ipc.create_or_open(kIpcSharedMemoryName)) {
+        reshade::log::message(reshade::log::level::info, "[DepthXR] Shared memory IPC ready.");
     } else {
         reshade::log::message(reshade::log::level::error, "[DepthXR] Failed to open shared memory IPC!");
     }
@@ -265,14 +342,12 @@ void on_destroy_device(device* dev) {
     std::lock_guard<std::mutex> lock(g_state.mutex);
     g_state.depth_tracker.on_destroy_device(dev);
     if (dev == g_state.active_device) {
+        retire_published_frames();
         if (g_state.engine) {
             g_state.engine->shutdown();
             g_state.engine.reset();
         }
         g_state.active_device = nullptr;
-        if (g_state.ipc) {
-            g_state.ipc.get()->addon.stereo_active.store(0, std::memory_order_release);
-        }
     }
 }
 
@@ -329,6 +404,7 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
         const auto api = dev->get_api();
         if (api != device_api::d3d11 && api != device_api::d3d12) return;
         if (g_state.engine) {
+            retire_published_frames();
             g_state.engine->shutdown();
             g_state.engine.reset();
         }
@@ -339,7 +415,7 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
             g_state.engine = std::move(eng);
             g_state.active_device = dev;
             g_state.active_api_name = api_to_string(api);
-            g_state.generation += 1;
+            g_state.announced_texture_epoch = 0;
         } else {
             return;
         }
@@ -447,19 +523,19 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
     }
 
     if (!g_state.settings.enabled) {
-        if (g_state.ipc) {
-            g_state.ipc.get()->addon.stereo_active.store(0, std::memory_order_release);
-            g_state.ipc.get()->addon.producer_heartbeat_ms.store(now_ms(), std::memory_order_release);
+        if (owns_producer_slot()) {
+            auto& a = g_state.ipc.get()->addon;
+            a.stereo_active.store(0, std::memory_order_release);
+            a.producer_heartbeat_ms.store(now_ms(), std::memory_order_release);
         }
         return;
     }
 
     float head_offset[3] = { 0.0f, 0.0f, 0.0f };
     bool headset_connected_now = false;
-    if (g_state.ipc) {
+    if (host_is_responding()) {
         const auto& host = g_state.ipc.get()->host;
-        const uint64_t hb = host.host_heartbeat_ms.load(std::memory_order_acquire);
-        if (hb > 0 && now_ms() - hb < 2000 && host.headset_connected.load(std::memory_order_acquire) != 0) {
+        if (host.headset_connected.load(std::memory_order_acquire) != 0) {
             headset_connected_now = true;
             head_offset[0] = host.head_offset_m[0];
             head_offset[1] = host.head_offset_m[1];
@@ -484,66 +560,28 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
 
     g_state.eye_width = pub.eye_width;
     g_state.eye_height = pub.eye_height;
-    g_state.addon_gpu_ms = (g_state.addon_gpu_ms < 0.001f)
-        ? res.gpu_submit_ms : (g_state.addon_gpu_ms * 0.9f + res.gpu_submit_ms * 0.1f);
+    g_state.addon_cpu_ms = (g_state.addon_cpu_ms < 0.001f)
+        ? res.cpu_ms : (g_state.addon_cpu_ms * 0.9f + res.cpu_ms * 0.1f);
     g_state.published_frames = res.published_frame_index;
 
-    if (g_state.ipc) {
-        auto& a = g_state.ipc.get()->addon;
-        a.magic = kIpcMagic;
-        a.protocol_version = kIpcProtocolVersion;
-        a.producer_pid.store(GetCurrentProcessId(), std::memory_order_relaxed);
-        a.graphics_api = static_cast<uint32_t>(pub.api);
-        a.adapter_luid_low = pub.adapter_luid_low;
-        a.adapter_luid_high = pub.adapter_luid_high;
-        a.dxgi_format = pub.dxgi_format;
-        a.eye_width = pub.eye_width;
-        a.eye_height = pub.eye_height;
-        a.slot_count = kRingSlots;
-        for (uint32_t i = 0; i < kRingSlots; ++i) {
-            a.left_tex_handles[i] = pub.left_handles[i];
-            a.right_tex_handles[i] = pub.right_handles[i];
+    const bool streaming = claim_producer_slot();
+    if (streaming) {
+        publish_frame(pub, res, depth.summary);
+    }
+    if (streaming != g_state.was_streaming) {
+        g_state.was_streaming = streaming;
+        if (!streaming && g_state.ipc) {
+            set_toast("DepthXR: another game is already streaming to the headset.", 6.0f);
         }
-        a.fence_handle = pub.fence_handle;
+    }
 
-        a.screen_distance_m = g_state.settings.screen_distance_m;
-        a.screen_width_m = g_state.settings.screen_width_m;
-        a.screen_curve_radius_m = g_state.settings.screen_curve_radius_m;
-        a.use_curved_screen = g_state.settings.use_curved_screen ? 1u : 0u;
-        a.screen_height_offset_m = g_state.settings.screen_height_offset_m;
-        a.xr_flip_x = static_cast<int32_t>(g_state.settings.xr_flip_x);
-        a.xr_flip_y = static_cast<int32_t>(g_state.settings.xr_flip_y);
-        a.xr_swap_eyes = g_state.settings.xr_swap_eyes ? 1u : 0u;
-
-        a.has_valid_depth = g_state.has_valid_depth ? 1u : 0u;
-        a.depth_width = depth.width;
-        a.depth_height = depth.height;
-        a.depth_is_reversed_z = depth.detected_reversed_z ? 1u : 0u;
-        a.hud_protected = g_state.settings.hud_protection ? 1u : 0u;
-        a.addon_gpu_ms = g_state.addon_gpu_ms;
-        a.game_fps = g_state.game_fps;
-        a.current_separation = g_state.settings.separation;
-        a.current_convergence = g_state.settings.convergence;
-        copy_cstr(a.game_exe_name, sizeof(a.game_exe_name), g_state.game_exe_name.c_str());
-        copy_cstr(a.depth_status_text, sizeof(a.depth_status_text), depth.summary.c_str());
-
-        if (pub.resources_recreated || a.generation.load(std::memory_order_relaxed) == 0) {
-            g_state.generation += 1;
-            a.generation.store(g_state.generation, std::memory_order_release);
-        }
-
-        a.latest_slot.store(res.published_slot, std::memory_order_relaxed);
-        a.stereo_active.store(1u, std::memory_order_relaxed);
-        a.producer_heartbeat_ms.store(now_ms(), std::memory_order_relaxed);
-        a.latest_frame_index.store(res.published_frame_index, std::memory_order_release);
-
-        if (!g_state.host_auto_launch_attempted &&
-            g_state.settings.auto_launch_host &&
-            g_state.published_frames >= 3)
-        {
-            g_state.host_auto_launch_attempted = true;
-            try_launch_host(false);
-        }
+    if (streaming &&
+        !g_state.host_auto_launch_attempted &&
+        g_state.settings.auto_launch_host &&
+        g_state.published_frames >= 3)
+    {
+        g_state.host_auto_launch_attempted = true;
+        try_launch_host(false);
     }
 }
 
@@ -570,7 +608,8 @@ void on_draw_overlay(effect_runtime*) {
     ui.depth_align_status = g_state.engine ? g_state.engine->get_depth_align_status() : std::string("Initializing...");
     ui.eye_width = g_state.eye_width;
     ui.eye_height = g_state.eye_height;
-    ui.addon_gpu_ms = g_state.addon_gpu_ms;
+    ui.addon_cpu_ms = g_state.addon_cpu_ms;
+    ui.unresponsive_host_running = !host_is_responding() && host_process_exists();
     ui.game_fps = g_state.game_fps;
     ui.published_frames = g_state.published_frames;
     ui.has_valid_depth = g_state.has_valid_depth;
@@ -687,14 +726,12 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpvReserved) {
                         g_state.engine->shutdown();
                         g_state.engine.reset();
                     }
-                    if (g_state.ipc) {
-                        clear_ipc_producer_state();
-                        g_state.ipc.close();
-                    }
+                    release_producer_slot();
+                    g_state.ipc.close();
                 }
                 reshade::unregister_addon(hModule);
             } else {
-                clear_ipc_producer_state();
+                release_producer_slot();
             }
             break;
     }

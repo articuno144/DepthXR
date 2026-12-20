@@ -2,22 +2,32 @@
 
 #include <dxgi1_4.h>
 
+#include <algorithm>
 #include <cstdio>
 
 using Microsoft::WRL::ComPtr;
 
 namespace depthxr {
 
+namespace {
+
+constexpr uint64_t kRetryIntervalMs = 500;
+
+bool too_soon_to_retry(uint64_t failed_key, uint64_t failed_at_ms, uint64_t key, uint64_t now) noexcept {
+    return failed_at_ms != 0 && failed_key == key && (now - failed_at_ms) < kRetryIntervalMs;
+}
+
+}
+
 bool IpcConsumer::initialize() {
-    bool created = false;
-    if (!shm_.create_or_open(kIpcSharedMemoryName, &created)) {
+    if (!shm_.create_or_open(kIpcSharedMemoryName)) {
         return false;
     }
     auto& h = shm_.get()->host;
-    h.host_pid.store(GetCurrentProcessId(), std::memory_order_release);
-    h.host_heartbeat_ms.store(now_ms(), std::memory_order_release);
+    h.magic = kIpcMagic;
+    h.protocol_version = kIpcProtocolVersion;
     h.headset_connected.store(0, std::memory_order_release);
-    h.session_active.store(0, std::memory_order_release);
+    h.host_heartbeat_ms.store(now_ms(), std::memory_order_release);
     last_recenter_seq_ = h.recenter_seq.load(std::memory_order_acquire);
     last_reconnect_seq_ = h.reconnect_seq.load(std::memory_order_acquire);
     return true;
@@ -27,111 +37,84 @@ void IpcConsumer::shutdown() {
     if (shm_) {
         auto& h = shm_.get()->host;
         h.headset_connected.store(0, std::memory_order_release);
-        h.session_active.store(0, std::memory_order_release);
         h.host_heartbeat_ms.store(0, std::memory_order_release);
-        h.host_pid.store(0, std::memory_order_release);
         shm_.close();
     }
-    release_shared_resources();
-    context4_.Reset();
-    context_.Reset();
-    device5_.Reset();
-    device1_.Reset();
-    device_.Reset();
-    has_device_luid_ = false;
+    watched_process_.reset();
+    watched_pid_ = 0;
+    release_device();
 }
 
 bool IpcConsumer::ensure_default_device() {
-    if (device_) return true;
-    return create_device_for_luid(0, 0);
+    return device_ || create_device(nullptr);
 }
 
-bool IpcConsumer::is_producer_alive() const {
+bool IpcConsumer::is_producer_alive() {
     if (!shm_) return false;
     const auto& a = shm_.get()->addon;
-    if (a.magic != kIpcMagic || a.protocol_version != kIpcProtocolVersion) return false;
+    if (!speaks_this_protocol(a)) return false;
 
     const uint32_t pid = a.producer_pid.load(std::memory_order_acquire);
-    const uint64_t hb = a.producer_heartbeat_ms.load(std::memory_order_acquire);
-    if (pid == 0 || hb == 0) return false;
-
-    HANDLE h_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (h_proc) {
-        DWORD exit_code = 0;
-        const bool got = (GetExitCodeProcess(h_proc, &exit_code) != FALSE);
-        CloseHandle(h_proc);
-        if (got && exit_code != STILL_ACTIVE) {
-            return false;
-        }
+    if (pid != watched_pid_) {
+        watched_pid_ = pid;
+        watched_process_.reset(pid != 0 ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr);
     }
-
-    const uint64_t now = now_ms();
-    return (now >= hb && (now - hb) < 8000);
+    if (pid == 0) return false;
+    if (watched_process_) {
+        return WaitForSingleObject(watched_process_.get(), 0) == WAIT_TIMEOUT;
+    }
+    // The process is gone, or it runs elevated and cannot be opened from here.
+    // Its heartbeat tells the two apart.
+    return heartbeat_is_fresh(a.producer_heartbeat_ms.load(std::memory_order_acquire), now_ms());
 }
 
-bool IpcConsumer::create_device_for_luid(uint32_t luid_low, int32_t luid_high) {
-    if (device_ && has_device_luid_ && current_luid_low_ == luid_low && current_luid_high_ == luid_high) {
-        return true;
+bool IpcConsumer::create_device(IDXGIAdapter* adapter) {
+    release_device();
+
+    const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    if (FAILED(D3D11CreateDevice(
+            adapter,
+            adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
+            nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            levels,
+            static_cast<UINT>(std::size(levels)),
+            D3D11_SDK_VERSION,
+            &device,
+            nullptr,
+            &context))) {
+        return false;
     }
 
+    ComPtr<IDXGIDevice> dxgi_device;
+    ComPtr<IDXGIAdapter> device_adapter;
+    DXGI_ADAPTER_DESC desc{};
+    if (FAILED(device.As(&dxgi_device)) ||
+        FAILED(dxgi_device->GetAdapter(&device_adapter)) ||
+        FAILED(device_adapter->GetDesc(&desc))) {
+        return false;
+    }
+
+    // Keeps the copy into the headset swapchain from queueing behind a game that saturates the GPU.
+    dxgi_device->SetGPUThreadPriority(7);
+
+    device_ = device;
+    context_ = context;
+    device_.As(&device1_);
+    device_.As(&device5_);
+    device_luid_ = { desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart };
+    return true;
+}
+
+void IpcConsumer::release_device() {
     release_shared_resources();
-    context4_.Reset();
     context_.Reset();
     device5_.Reset();
     device1_.Reset();
     device_.Reset();
-
-    ComPtr<IDXGIAdapter> target_adapter;
-    if (luid_low != 0 || luid_high != 0) {
-        ComPtr<IDXGIFactory4> factory;
-        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
-            LUID luid{};
-            luid.LowPart = luid_low;
-            luid.HighPart = luid_high;
-            factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&target_adapter));
-        }
-    }
-
-    const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-    const D3D_DRIVER_TYPE driver_type = target_adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
-    const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-
-    HRESULT hr = D3D11CreateDevice(
-        target_adapter.Get(),
-        driver_type,
-        nullptr,
-        flags,
-        levels,
-        static_cast<UINT>(std::size(levels)),
-        D3D11_SDK_VERSION,
-        &device_,
-        nullptr,
-        &context_);
-    if (FAILED(hr)) {
-        return false;
-    }
-
-    device_.As(&device1_);
-    device_.As(&device5_);
-    context_.As(&context4_);
-
-    ComPtr<IDXGIDevice> dxgi_dev;
-    if (SUCCEEDED(device_.As(&dxgi_dev))) {
-        // Request maximum WDDM GPU scheduling priority (like SteamVR / Virtual Desktop) so
-        // VR swapchain submission never starves behind a 98%-loaded 4K game GPU queue!
-        dxgi_dev->SetGPUThreadPriority(7);
-
-        ComPtr<IDXGIAdapter> adapter;
-        if (SUCCEEDED(dxgi_dev->GetAdapter(&adapter))) {
-            DXGI_ADAPTER_DESC desc{};
-            if (SUCCEEDED(adapter->GetDesc(&desc))) {
-                current_luid_low_ = desc.AdapterLuid.LowPart;
-                current_luid_high_ = desc.AdapterLuid.HighPart;
-                has_device_luid_ = true;
-            }
-        }
-    }
-    return true;
+    device_luid_ = {};
 }
 
 void IpcConsumer::release_shared_resources() {
@@ -142,49 +125,96 @@ void IpcConsumer::release_shared_resources() {
     shared_fence_.Reset();
     opened_pid_ = 0;
     opened_generation_ = 0;
-    last_consumed_frame_ = 0;
+    first_frame_ = 0;
 }
 
-bool IpcConsumer::open_shared_resources(const AddonToHostBlock& addon) {
-    release_shared_resources();
+bool IpcConsumer::open_shared_resources(
+    const AddonToHostBlock& addon, uint32_t pid, uint32_t generation, bool log_failure)
+{
     if (!device1_) return false;
 
-    const uint32_t pid = addon.producer_pid.load(std::memory_order_acquire);
-    const uint32_t gen = addon.generation.load(std::memory_order_acquire);
-    if (pid == 0 || gen == 0) return false;
+    uint64_t left_handles[kRingSlots];
+    uint64_t right_handles[kRingSlots];
+    for (uint32_t i = 0; i < kRingSlots; ++i) {
+        left_handles[i] = addon.left_tex_handles[i];
+        right_handles[i] = addon.right_tex_handles[i];
+    }
+    const uint64_t fence_handle = addon.fence_handle;
+    const uint64_t first_frame = addon.first_frame_index;
+    if (addon.generation.load(std::memory_order_acquire) != generation ||
+        addon.producer_pid.load(std::memory_order_acquire) != pid) {
+        return false;
+    }
 
+    ComPtr<ID3D11Texture2D> left[kRingSlots];
+    ComPtr<ID3D11Texture2D> right[kRingSlots];
     for (uint32_t i = 0; i < kRingSlots; ++i) {
         UniqueHandle local_l, local_r;
-        DWORD err_l = 0, err_r = 0;
-        if (!duplicate_handle_from_process(pid, addon.left_tex_handles[i], local_l, &err_l) ||
-            !duplicate_handle_from_process(pid, addon.right_tex_handles[i], local_r, &err_r)) {
-            std::fprintf(stderr, "[DepthXRHost] DuplicateHandle failed for slot %u (pid=%u, err=%lu/%lu)\n",
-                i, pid, err_l, err_r);
-            release_shared_resources();
-            return false;
-        }
-
-        if (FAILED(device1_->OpenSharedResource1(local_l.get(), IID_PPV_ARGS(&shared_left_[i]))) ||
-            FAILED(device1_->OpenSharedResource1(local_r.get(), IID_PPV_ARGS(&shared_right_[i])))) {
-            std::fprintf(stderr, "[DepthXRHost] OpenSharedResource1 failed for slot %u\n", i);
-            release_shared_resources();
-            return false;
-        }
-    }
-
-    if (device5_ && addon.fence_handle != 0) {
-        UniqueHandle local_fence;
-        if (duplicate_handle_from_process(pid, addon.fence_handle, local_fence)) {
-            if (FAILED(device5_->OpenSharedFence(local_fence.get(), IID_PPV_ARGS(&shared_fence_)))) {
-                shared_fence_.Reset();
+        DWORD err = 0;
+        if (!duplicate_handle_from_process(pid, left_handles[i], local_l, &err) ||
+            !duplicate_handle_from_process(pid, right_handles[i], local_r, &err)) {
+            if (log_failure) {
+                std::fprintf(stderr,
+                    "[DepthXRHost] Cannot reach the game's shared textures (pid %u, DuplicateHandle error %lu).%s\n",
+                    pid, err,
+                    err == ERROR_ACCESS_DENIED
+                        ? " If the game runs as administrator, start DepthXRHost as administrator too."
+                        : "");
             }
+            return false;
+        }
+
+        HRESULT hr = device1_->OpenSharedResource1(local_l.get(), IID_PPV_ARGS(&left[i]));
+        if (SUCCEEDED(hr)) {
+            hr = device1_->OpenSharedResource1(local_r.get(), IID_PPV_ARGS(&right[i]));
+        }
+        if (FAILED(hr)) {
+            if (log_failure) {
+                std::fprintf(stderr, "[DepthXRHost] OpenSharedResource1 failed for ring slot %u (0x%08lX).\n",
+                    i, static_cast<unsigned long>(hr));
+            }
+            return false;
         }
     }
 
+    ComPtr<ID3D11Fence> fence;
+    if (device5_ && fence_handle != 0) {
+        UniqueHandle local_fence;
+        if (duplicate_handle_from_process(pid, fence_handle, local_fence)) {
+            device5_->OpenSharedFence(local_fence.get(), IID_PPV_ARGS(&fence));
+        }
+    }
+    if (!fence) {
+        std::fprintf(stderr,
+            "[DepthXRHost] No shared GPU fence with this game. Frames are shown one behind and may tear.\n");
+    }
+
+    D3D11_TEXTURE2D_DESC desc{};
+    left[0]->GetDesc(&desc);
+
+    for (uint32_t i = 0; i < kRingSlots; ++i) {
+        shared_left_[i] = left[i];
+        shared_right_[i] = right[i];
+    }
+    shared_fence_ = fence;
     opened_pid_ = pid;
-    opened_generation_ = gen;
-    last_consumed_frame_ = 0;
+    opened_generation_ = generation;
+    first_frame_ = first_frame;
+    eye_width_ = desc.Width;
+    eye_height_ = desc.Height;
+    eye_format_ = static_cast<uint32_t>(desc.Format);
     return true;
+}
+
+void IpcConsumer::report_incompatible_addon(const AddonToHostBlock& addon) {
+    if (addon.magic != kIpcMagic || addon.protocol_version == reported_protocol_) {
+        return;
+    }
+    reported_protocol_ = addon.protocol_version;
+    std::fprintf(stderr,
+        "[DepthXRHost] The DepthXR add-on in the running game speaks IPC protocol %u, this host speaks %u. "
+        "They come from different releases. Install the add-on of this release into that game again.\n",
+        addon.protocol_version, kIpcProtocolVersion);
 }
 
 bool IpcConsumer::poll_frame(
@@ -214,81 +244,92 @@ bool IpcConsumer::poll_frame(
         out_reconnect_requested = true;
     }
 
-    if (a.magic != kIpcMagic || a.protocol_version != kIpcProtocolVersion) {
+    if (!speaks_this_protocol(a)) {
+        report_incompatible_addon(a);
         return false;
     }
 
-    const uint64_t hb = a.producer_heartbeat_ms.load(std::memory_order_acquire);
     const uint64_t now = now_ms();
-    const bool alive = (hb > 0 && now >= hb && (now - hb) < 2500);
-    if (!alive || a.stereo_active.load(std::memory_order_acquire) == 0) {
-        if (opened_pid_ != 0 && !alive) {
-            release_shared_resources();
-        }
+    if (!heartbeat_is_fresh(a.producer_heartbeat_ms.load(std::memory_order_acquire), now)) {
+        release_shared_resources();
+        return false;
+    }
+    if (a.stereo_active.load(std::memory_order_acquire) == 0) {
         return false;
     }
 
     const uint32_t pid = a.producer_pid.load(std::memory_order_acquire);
-    const uint32_t gen = a.generation.load(std::memory_order_acquire);
-    if (pid == 0 || gen == 0 || a.eye_width == 0 || a.eye_height == 0) {
+    const uint32_t generation = a.generation.load(std::memory_order_acquire);
+    if (pid == 0 || generation == 0) {
         return false;
     }
 
-    if (!device_ || !has_device_luid_ ||
-        current_luid_low_ != a.adapter_luid_low ||
-        current_luid_high_ != a.adapter_luid_high)
-    {
-        if (!create_device_for_luid(a.adapter_luid_low, a.adapter_luid_high)) {
+    if (device_) {
+        const HRESULT removed = device_->GetDeviceRemovedReason();
+        if (FAILED(removed)) {
+            std::fprintf(stderr, "[DepthXRHost] The GPU device was removed (0x%08lX). Creating a new one.\n",
+                static_cast<unsigned long>(removed));
+            release_device();
+        }
+    }
+
+    const Luid wanted{ a.adapter_luid_low, a.adapter_luid_high };
+    if (!device_ || !(device_luid_ == wanted)) {
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(wanted.high)) << 32) | wanted.low;
+        if (too_soon_to_retry(failed_device_.key, failed_device_.at_ms, key, now)) {
             return false;
         }
+        ComPtr<IDXGIFactory4> factory;
+        ComPtr<IDXGIAdapter> adapter;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+            factory->EnumAdapterByLuid(LUID{ wanted.low, wanted.high }, IID_PPV_ARGS(&adapter));
+        }
+        if (!adapter || !create_device(adapter.Get())) {
+            if (failed_device_.at_ms == 0 || failed_device_.key != key) {
+                std::fprintf(stderr,
+                    "[DepthXRHost] Cannot create a D3D11 device on the game's GPU (adapter LUID %08lX:%08lX)%s\n",
+                    static_cast<unsigned long>(wanted.high), static_cast<unsigned long>(wanted.low),
+                    adapter ? "." : ": this process does not see that adapter.");
+            }
+            failed_device_ = { key, now };
+            return false;
+        }
+        failed_device_ = {};
         out_device_changed = true;
     }
 
-    if (opened_pid_ != pid || opened_generation_ != gen) {
-        if (!open_shared_resources(a)) {
+    if (opened_pid_ != pid || opened_generation_ != generation) {
+        const uint64_t key = (static_cast<uint64_t>(pid) << 32) | generation;
+        if (too_soon_to_retry(failed_open_.key, failed_open_.at_ms, key, now)) {
             return false;
         }
+        const bool first_failure = (failed_open_.at_ms == 0 || failed_open_.key != key);
+        if (!open_shared_resources(a, pid, generation, first_failure)) {
+            release_shared_resources();
+            failed_open_ = { key, now };
+            return false;
+        }
+        failed_open_ = {};
     }
 
-    const uint64_t latest_frame = a.latest_frame_index.load(std::memory_order_acquire);
-    const uint32_t latest_slot = a.latest_slot.load(std::memory_order_acquire) % kRingSlots;
-    if (latest_frame == 0 || !shared_left_[latest_slot] || !shared_right_[latest_slot]) {
+    const uint64_t latest = a.latest_frame_index.load(std::memory_order_acquire);
+    uint64_t target = latest;
+    if (shared_fence_) {
+        target = std::min(latest, shared_fence_->GetCompletedValue());
+    } else if (latest > first_frame_) {
+        target = latest - 1;
+    }
+    if (target == 0 || target < first_frame_) {
         return false;
     }
 
-    // Non-stalling triple-buffered frame pickup:
-    // When a 4K game runs uncapped at 98% GPU load, its newest submitted frame (latest_frame)
-    // may still sit in the game's GPU queue for 9-30 ms. Waiting on it inside xrBeginFrame->xrEndFrame
-    // would stall PICO OpenXR & NVENC (WaitCopyFence) and drop VR FPS below 72/90 Hz!
-    // If latest_frame is still in-flight on GPU, immediately grab the already-completed (latest_frame - 1)
-    // from our 3-slot ring with ZERO fence wait!
-    uint64_t target_frame = latest_frame;
-    uint32_t target_slot = latest_slot;
-    bool need_gpu_wait = true;
-    if (shared_fence_) {
-        const uint64_t completed = shared_fence_->GetCompletedValue();
-        if (completed >= latest_frame) {
-            need_gpu_wait = false;
-        } else if (kRingSlots >= 3 && latest_frame >= 2 && completed >= (latest_frame - 1)) {
-            const uint32_t prev_slot = static_cast<uint32_t>((latest_frame - 1) % kRingSlots);
-            if (shared_left_[prev_slot] && shared_right_[prev_slot]) {
-                target_frame = latest_frame - 1;
-                target_slot = prev_slot;
-                need_gpu_wait = false;
-            }
-        }
-    }
-    if (need_gpu_wait && shared_fence_ && context4_ && target_frame > last_consumed_frame_) {
-        context4_->Wait(shared_fence_.Get(), target_frame);
-    }
-    last_consumed_frame_ = target_frame;
-
-    out_frame.left_texture = shared_left_[target_slot].Get();
-    out_frame.right_texture = shared_right_[target_slot].Get();
-    out_frame.width = a.eye_width;
-    out_frame.height = a.eye_height;
-    out_frame.dxgi_format = a.dxgi_format;
-    out_frame.frame_index = target_frame;
+    const uint32_t slot = static_cast<uint32_t>(target % kRingSlots);
+    out_frame.left_texture = shared_left_[slot].Get();
+    out_frame.right_texture = shared_right_[slot].Get();
+    out_frame.width = eye_width_;
+    out_frame.height = eye_height_;
+    out_frame.dxgi_format = eye_format_;
+    out_frame.frame_index = target;
     out_frame.screen.distance_m = a.screen_distance_m > 0.2f ? a.screen_distance_m : 2.0f;
     out_frame.screen.width_m = a.screen_width_m > 0.2f ? a.screen_width_m : 2.80f;
     out_frame.screen.height_offset_m = std::clamp(a.screen_height_offset_m, -1.5f, 1.5f);
@@ -298,38 +339,27 @@ bool IpcConsumer::poll_frame(
     out_frame.screen.flip_y_override = to_flip_override(a.xr_flip_y);
     out_frame.screen.swap_eyes = (a.xr_swap_eyes != 0);
 
-    out_info.active = true;
-    out_info.producer_pid = pid;
-    out_info.generation = gen;
     out_info.api = static_cast<GraphicsApi>(a.graphics_api);
-    out_info.eye_width = a.eye_width;
-    out_info.eye_height = a.eye_height;
     out_info.has_valid_depth = (a.has_valid_depth != 0);
     out_info.game_fps = a.game_fps;
-    out_info.addon_gpu_ms = a.addon_gpu_ms;
-    out_info.game_exe = a.game_exe_name;
-    out_info.depth_status = a.depth_status_text;
+    out_info.addon_cpu_ms = a.addon_cpu_ms;
+    out_info.game_exe = read_cstr(a.game_exe_name);
+    out_info.depth_status = read_cstr(a.depth_status_text);
 
     return true;
 }
 
 void IpcConsumer::publish_host_telemetry(
     const std::string& backend_name,
-    const HeadsetTelemetry& telemetry,
-    uint64_t total_frames_submitted)
+    const HeadsetTelemetry& telemetry)
 {
     if (!shm_) return;
     auto& h = shm_.get()->host;
-    h.host_pid.store(GetCurrentProcessId(), std::memory_order_relaxed);
     h.headset_connected.store(telemetry.connected ? 1u : 0u, std::memory_order_relaxed);
-    h.session_active.store(telemetry.session_active ? 1u : 0u, std::memory_order_relaxed);
     for (int i = 0; i < 3; ++i) h.head_offset_m[i] = telemetry.head_offset_m[i];
-    for (int i = 0; i < 4; ++i) h.head_quat[i] = telemetry.head_quat[i];
     h.measured_ipd_mm = telemetry.measured_ipd_mm;
     h.xr_fps = (telemetry.frame_time_ms > 0.05f) ? (1000.0f / telemetry.frame_time_ms) : telemetry.display_refresh_hz;
     h.xr_frame_time_ms = telemetry.frame_time_ms;
-    h.xr_refresh_hz = telemetry.display_refresh_hz;
-    h.frames_submitted.store(total_frames_submitted, std::memory_order_relaxed);
     copy_cstr(h.backend_name, sizeof(h.backend_name), backend_name.c_str());
     copy_cstr(h.runtime_name, sizeof(h.runtime_name), telemetry.runtime_name.c_str());
     copy_cstr(h.status_message, sizeof(h.status_message), telemetry.status_message.c_str());

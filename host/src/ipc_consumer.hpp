@@ -13,15 +13,10 @@
 namespace depthxr {
 
 struct ConsumedGameInfo {
-    bool active = false;
-    uint32_t producer_pid = 0;
-    uint32_t generation = 0;
     GraphicsApi api = GraphicsApi::Unknown;
-    uint32_t eye_width = 0;
-    uint32_t eye_height = 0;
     bool has_valid_depth = false;
     float game_fps = 0.0f;
-    float addon_gpu_ms = 0.0f;
+    float addon_cpu_ms = 0.0f;
     std::string game_exe;
     std::string depth_status;
 };
@@ -34,6 +29,7 @@ public:
     bool initialize();
     void shutdown();
 
+    // Returns the newest frame the game's GPU has finished. Never waits for the GPU.
     bool poll_frame(
         StereoFrameInput& out_frame,
         ConsumedGameInfo& out_info,
@@ -43,18 +39,32 @@ public:
 
     void publish_host_telemetry(
         const std::string& backend_name,
-        const HeadsetTelemetry& telemetry,
-        uint64_t total_frames_submitted);
+        const HeadsetTelemetry& telemetry);
 
     ID3D11Device* d3d11_device() const { return device_.Get(); }
     ID3D11DeviceContext* d3d11_context() const { return context_.Get(); }
     bool ensure_default_device();
-    bool is_producer_alive() const;
+
+    // True while the game process exists, whether or not it is presenting frames.
+    bool is_producer_alive();
 
 private:
-    bool create_device_for_luid(uint32_t luid_low, int32_t luid_high);
-    bool open_shared_resources(const AddonToHostBlock& addon);
+    struct Luid {
+        uint32_t low = 0;
+        int32_t high = 0;
+        bool operator==(const Luid&) const = default;
+    };
+
+    struct FailedAttempt {
+        uint64_t key = 0;
+        uint64_t at_ms = 0;
+    };
+
+    bool create_device(IDXGIAdapter* adapter);
+    void release_device();
+    bool open_shared_resources(const AddonToHostBlock& addon, uint32_t pid, uint32_t generation, bool log_failure);
     void release_shared_resources();
+    void report_incompatible_addon(const AddonToHostBlock& addon);
 
     SharedMemoryMapping<SharedMemoryBlock> shm_;
 
@@ -62,15 +72,21 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Device1> device1_;
     Microsoft::WRL::ComPtr<ID3D11Device5> device5_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
-    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context4_;
+    Luid device_luid_;
 
-    uint32_t current_luid_low_ = 0;
-    int32_t current_luid_high_ = 0;
-    bool has_device_luid_ = false;
+    FailedAttempt failed_device_;
+    FailedAttempt failed_open_;
+    uint32_t reported_protocol_ = 0;
+
+    uint32_t watched_pid_ = 0;
+    UniqueHandle watched_process_;
 
     uint32_t opened_pid_ = 0;
     uint32_t opened_generation_ = 0;
-    uint64_t last_consumed_frame_ = 0;
+    uint64_t first_frame_ = 0;
+    uint32_t eye_width_ = 0;
+    uint32_t eye_height_ = 0;
+    uint32_t eye_format_ = 0;
     uint32_t last_recenter_seq_ = 0;
     uint32_t last_reconnect_seq_ = 0;
 

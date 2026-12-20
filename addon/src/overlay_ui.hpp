@@ -19,10 +19,11 @@ struct AddonUiState {
     std::string depth_align_status;
     uint32_t eye_width = 0;
     uint32_t eye_height = 0;
-    float addon_gpu_ms = 0.0f;
+    float addon_cpu_ms = 0.0f;
     float game_fps = 0.0f;
     uint64_t published_frames = 0;
     bool has_valid_depth = false;
+    bool unresponsive_host_running = false;
     bool request_save_profile = false;
     bool request_reset_defaults = false;
     bool request_recenter = false;
