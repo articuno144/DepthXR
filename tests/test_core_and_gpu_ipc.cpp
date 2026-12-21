@@ -719,6 +719,39 @@ void test_shader_hud_is_left_alone_and_fills_no_hole(StereoShaderRig& rig) {
     EXPECT_TRUE(max_hole_green < 100, "Shader does not fill a hole beside the HUD with HUD colours");
 }
 
+void test_shader_scene_beside_a_hud_keeps_its_depth(StereoShaderRig& rig) {
+    constexpr uint32_t W = 256, H = 64;
+    constexpr uint32_t kHudX0 = 120, kHudX1 = 160, kGlowX0 = 112, kY0 = 16, kY1 = 48;
+    // A bright HUD panel at the near plane on a far wall. Left of the panel the wall carries a glow
+    // in the panel's colour, the way a soft shadow or an outline drawn into the scene looks.
+    ShaderScene scene;
+    scene.width = W;
+    scene.height = H;
+    scene.color.assign(W * H, pack_rgb(30, 40, 90));
+    scene.depth.assign(W * H, 1.0f);
+    for (uint32_t y = kY0; y < kY1; ++y) {
+        for (uint32_t x = kGlowX0; x < kHudX0; ++x) {
+            scene.color[y * W + x] = pack_rgb(206, 200, 66);
+        }
+        for (uint32_t x = kHudX0; x < kHudX1; ++x) {
+            scene.color[y * W + x] = pack_rgb(250, 240, 60);
+            scene.depth[y * W + x] = 0.0f;
+        }
+    }
+    scene.settings.depth_convention = static_cast<int32_t>(depthxr::DepthConvention::StandardZ);
+
+    const ShaderFrame frame = rig.render(scene);
+    int pulled_forward = 0;
+    for (uint32_t y = kY0 + 4; y < kY1 - 4; ++y) {
+        for (uint32_t x = kHudX0 - 20; x < kHudX1 + 20; ++x) {
+            const bool is_hud = (x >= kHudX0 && x < kHudX1);
+            pulled_forward += (!is_hud && frame.prep[y * W + x][1] < 0.99f);
+        }
+    }
+    std::printf("  Wall pixels beside a HUD panel that got a depth nearer than the wall: %d\n", pulled_forward);
+    EXPECT_TRUE(pulled_forward == 0, "Shader gives the scene beside a HUD its own depth, not the HUD's");
+}
+
 void test_auto_depth_aligner_and_lens_distortion(depthxr::test::StereoShaderRig& rig) {
     constexpr uint32_t W = depthxr::DepthAligner::kGridWidth;
     constexpr uint32_t H = depthxr::DepthAligner::kGridHeight;
@@ -936,6 +969,7 @@ int main() {
         test_shader_depth_and_disparity(rig);
         test_shader_wide_disparity_reaches_the_far_field(rig);
         test_shader_hud_is_left_alone_and_fills_no_hole(rig);
+        test_shader_scene_beside_a_hud_keeps_its_depth(rig);
     }
     test_auto_depth_aligner_and_lens_distortion(rig);
 

@@ -178,6 +178,16 @@ float3 SamplePrepColorUV(float2 uv)
     return SoftTonemapSDR(gPrepColorTex.SampleLevel(gLinearClamp, saturate(uv), 0).rgb);
 }
 
+// A HUD is drawn at the near plane, so its depth says nothing about the scene.
+bool IsHudDepth(float rawZ)
+{
+    if (gHudProtection == 0u)
+    {
+        return false;
+    }
+    return (gReversedZ != 0u) ? (rawZ >= 1.0f - gHudDepthThreshold) : (rawZ <= gHudDepthThreshold);
+}
+
 static const int2 kFgCliffProbes[10] = {
     int2(-3,  0), int2( 3,  0), int2( 0, -3), int2( 0,  3),
     int2(-6,  0), int2( 6,  0), int2( 0, -6), int2( 0,  6),
@@ -201,20 +211,11 @@ void CS_PrepareDepth(uint3 dtid : SV_DispatchThreadID)
     float rawCenter = SampleRawDepthUV(uv);
     float linCenter = LinearizeDepth(rawCenter);
 
-    float hudMask = 0.0f;
-    if (gHudProtection != 0u)
-    {
-        bool isExactNear = (gReversedZ != 0u)
-            ? (rawCenter >= (1.0f - gHudDepthThreshold))
-            : (rawCenter <= gHudDepthThreshold);
-        if (isExactNear)
-        {
-            hudMask = 1.0f;
-        }
-    }
+    float hudMask = IsHudDepth(rawCenter) ? 1.0f : 0.0f;
 
     float minLinDepth = linCenter;
     float maxLinDepth = linCenter;
+    float minSceneLinDepth = linCenter;
     int radius = gEdgeDilationPx;
     int r2Plus = radius * radius + 1;
 
@@ -227,9 +228,14 @@ void CS_PrepareDepth(uint3 dtid : SV_DispatchThreadID)
             if (dx == 0 && dy == 0) continue;
             if (dx * dx + dy * dy > r2Plus) continue;
             float2 nUv = uv + float2(float(dx), float(dy)) * invSize;
-            float nLin = LinearizeDepth(SampleRawDepthUV(nUv));
+            float nRaw = SampleRawDepthUV(nUv);
+            float nLin = LinearizeDepth(nRaw);
             minLinDepth = min(minLinDepth, nLin);
             maxLinDepth = max(maxLinDepth, nLin);
+            if (!IsHudDepth(nRaw))
+            {
+                minSceneLinDepth = min(minSceneLinDepth, nLin);
+            }
         }
     }
 
@@ -237,9 +243,9 @@ void CS_PrepareDepth(uint3 dtid : SV_DispatchThreadID)
     float effectiveLin = linCenter;
     bool snapped = false;
 
-    if (hudMask < 0.5f && edgeSpan > gDepthEdgeThreshold && (linCenter - minLinDepth) > 0.04f)
+    if (hudMask < 0.5f && edgeSpan > gDepthEdgeThreshold && (linCenter - minSceneLinDepth) > 0.04f)
     {
-        effectiveLin = minLinDepth;
+        effectiveLin = minSceneLinDepth;
         snapped = true;
     }
 
@@ -253,8 +259,9 @@ void CS_PrepareDepth(uint3 dtid : SV_DispatchThreadID)
         for (int i = 0; i < 10; ++i)
         {
             int2 off = kFgCliffProbes[i];
-            float pLin = LinearizeDepth(SampleRawDepthUV(uv + float2(off) * invSize));
-            if ((linCenter - pLin) > gDepthEdgeThreshold)
+            float pRaw = SampleRawDepthUV(uv + float2(off) * invSize);
+            float pLin = LinearizeDepth(pRaw);
+            if (!IsHudDepth(pRaw) && (linCenter - pLin) > gDepthEdgeThreshold)
             {
                 bestOff = off;
                 nearFgLin = pLin;
