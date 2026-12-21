@@ -21,6 +21,10 @@ D3D12_RESOURCE_BARRIER make_transition(ID3D12Resource* res, D3D12_RESOURCE_STATE
     return b;
 }
 
+// The sizes of the two descriptor tables in the root signature (t0 to t4 and u0 to u1).
+constexpr UINT kSrvTableSize = 5u;
+constexpr UINT kUavTableSize = 2u;
+
 constexpr UINT kPass1SrvBase = 0u;
 constexpr UINT kPass1UavBase = 2u;
 constexpr UINT kPass2SrvBase = 3u;
@@ -30,7 +34,13 @@ constexpr UINT kPass3Stride = 7u;
 constexpr UINT kPass4Base = kPass3Base + kRingSlots * kPass3Stride;
 constexpr UINT kPass4Stride = 5u;
 constexpr UINT kAlignUavSlot = kPass4Base + kRingSlots * kPass4Stride;
-constexpr UINT kDescHeapSize = kAlignUavSlot + 2u;
+constexpr UINT kBlitSrvSlot = kAlignUavSlot + kUavTableSize;
+// A table has to lie inside the heap in full, also when the pass reads only its first entry.
+constexpr UINT kDescHeapSize = kBlitSrvSlot + kSrvTableSize;
+
+// Each ring slot has its own copy of the constants, at the 256-byte spacing D3D12 asks for.
+constexpr UINT64 kCbSlotBytes = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+static_assert(sizeof(StereoGpuCB) <= kCbSlotBytes, "StereoGpuCB no longer fits one constant slot");
 
 class StereoDibrD3D12 final : public IStereoDibrEngine {
 public:
@@ -71,13 +81,13 @@ public:
 
         D3D12_DESCRIPTOR_RANGE srv_range{};
         srv_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        srv_range.NumDescriptors = 5;
+        srv_range.NumDescriptors = kSrvTableSize;
         srv_range.BaseShaderRegister = 0;
         srv_range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 
         D3D12_DESCRIPTOR_RANGE uav_range{};
         uav_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-        uav_range.NumDescriptors = 2;
+        uav_range.NumDescriptors = kUavTableSize;
         uav_range.BaseShaderRegister = 0;
         uav_range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 
@@ -134,6 +144,15 @@ public:
             return engine_start_failed("Direct3D 12", "a compute pipeline could not be built.");
         }
 
+        D3D12_DESCRIPTOR_HEAP_DESC rtv_hd{};
+        rtv_hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        rtv_hd.NumDescriptors = 1;
+        if (!compile_blit_shader("VS_Full", "vs_5_0", blit_vs_) ||
+            !compile_blit_shader("PS_Full", "ps_5_0", blit_ps_) ||
+            FAILED(device_->CreateDescriptorHeap(&rtv_hd, IID_PPV_ARGS(&rtv_heap_)))) {
+            return engine_start_failed("Direct3D 12", "the desktop preview draw could not be set up.");
+        }
+
         if (create_tex2d(DepthAligner::kGridWidth, DepthAligner::kGridHeight, DXGI_FORMAT_R8G8_UNORM,
                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_HEAP_FLAG_NONE,
                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, align_tex_))
@@ -163,7 +182,7 @@ public:
         upload_hp.Type = D3D12_HEAP_TYPE_UPLOAD;
         D3D12_RESOURCE_DESC cb_rd{};
         cb_rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        cb_rd.Width = 256ull * kRingSlots;
+        cb_rd.Width = kCbSlotBytes * kRingSlots;
         cb_rd.Height = 1;
         cb_rd.DepthOrArraySize = 1;
         cb_rd.MipLevels = 1;
@@ -180,12 +199,6 @@ public:
             return engine_start_failed("Direct3D 12", "the shared fence could not be created.");
         }
         fence_handle_.reset(h_fence);
-        // ID3D12Fence::SetEventOnCompletion with a null event blocks until the fence is reached,
-        // so every wait in this engine relies on the event existing.
-        fence_event_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-        if (!fence_event_) {
-            return engine_start_failed("Direct3D 12", "the fence event could not be created.");
-        }
 
         initialized_ = true;
         reshade::log::message(reshade::log::level::info, "[DepthXR] D3D12 Stereo DIBR engine initialized.");
@@ -200,11 +213,15 @@ public:
             cb_mapped_ = nullptr;
         }
         cb_upload_.Reset();
-        fence_event_.reset();
         fence_handle_.reset();
         shared_fence_.Reset();
         align_readback_.Reset();
         align_tex_.Reset();
+        pso_blit_.Reset();
+        blit_fmt_ = DXGI_FORMAT_UNKNOWN;
+        rtv_heap_.Reset();
+        blit_ps_.Reset();
+        blit_vs_.Reset();
         pso_align_.Reset();
         pso_preview_.Reset();
         pso_inpaint_.Reset();
@@ -268,10 +285,7 @@ public:
 
         const uint64_t next_frame = frame_counter_ + 1;
         const uint32_t slot = static_cast<uint32_t>(next_frame % kRingSlots);
-        if (slot_fence_val_[slot] > 0 && shared_fence_->GetCompletedValue() < slot_fence_val_[slot]) {
-            shared_fence_->SetEventOnCompletion(slot_fence_val_[slot], fence_event_.get());
-            WaitForSingleObject(fence_event_.get(), 200);
-        }
+        wait_for_frame(slot_fence_val_[slot]);
 
         bool has_valid_depth = false;
         uint32_t depth_w = out_w;
@@ -293,9 +307,6 @@ public:
         const auto bb_rs_state = from_present
             ? reshade::api::resource_usage::present
             : reshade::api::resource_usage::render_target;
-        const auto bb_d3d_state = from_present
-            ? D3D12_RESOURCE_STATE_PRESENT
-            : D3D12_RESOURCE_STATE_RENDER_TARGET;
         {
             const reshade::api::resource color_dst_rs = { reinterpret_cast<uint64_t>(color_copy_.Get()) };
             rs_cmd_list->barrier(backbuffer_res, bb_rs_state, reshade::api::resource_usage::copy_source);
@@ -304,9 +315,12 @@ public:
 
             if (has_valid_depth && depth_src) {
                 const reshade::api::resource depth_dst_rs = { reinterpret_cast<uint64_t>(depth_copy_.Get()) };
+                // ReShade does not report the state a game leaves its depth buffer in at Present.
+                // Depth write is assumed, which is where a game that never samples its depth
+                // buffer ends the frame.
                 const auto src_state = depth.from_clear_snapshot
                     ? reshade::api::resource_usage::copy_dest
-                    : reshade::api::resource_usage::depth_stencil;
+                    : reshade::api::resource_usage::depth_stencil_write;
                 rs_cmd_list->barrier(depth.resource, src_state, reshade::api::resource_usage::copy_source);
                 rs_cmd_list->copy_resource(depth.resource, depth_dst_rs);
                 rs_cmd_list->barrier(depth.resource, reshade::api::resource_usage::copy_source, src_state);
@@ -326,8 +340,7 @@ public:
             align_readback_ && shared_fence_ && shared_fence_->GetCompletedValue() >= align_copy_frame_)
         {
             void* mapped_rb = nullptr;
-            D3D12_RANGE rr{ 0, static_cast<SIZE_T>(align_footprint_.Footprint.RowPitch) * DepthAligner::kGridHeight };
-            if (SUCCEEDED(align_readback_->Map(0, &rr, &mapped_rb)) && mapped_rb) {
+            if (SUCCEEDED(align_readback_->Map(0, nullptr, &mapped_rb)) && mapped_rb) {
                 const float aspect = static_cast<float>(out_w) / std::max(static_cast<float>(out_h), 1.0f);
                 const DepthAlignFrameReport rep = aligner_.analyze_rg8_frame(
                     static_cast<const uint8_t*>(mapped_rb),
@@ -349,7 +362,7 @@ public:
             settings, aligner_, use_auto_align, has_manual_align, last_align_status_);
 
         populate_stereo_gpu_cb(
-            *reinterpret_cast<StereoGpuCB*>(cb_mapped_ + 256ull * slot),
+            *reinterpret_cast<StereoGpuCB*>(cb_mapped_ + kCbSlotBytes * slot),
             color_w, color_h, depth_w, depth_h, out_w, out_h,
             depth, settings, align, head_offset_m, has_valid_depth, has_history_, next_frame);
 
@@ -361,7 +374,7 @@ public:
         ID3D12DescriptorHeap* heaps[1] = { desc_heap_.Get() };
         cmd_list_->SetDescriptorHeaps(1, heaps);
         cmd_list_->SetComputeRootSignature(root_sig_.Get());
-        cmd_list_->SetComputeRootConstantBufferView(0, cb_upload_->GetGPUVirtualAddress() + 256ull * slot);
+        cmd_list_->SetComputeRootConstantBufferView(0, cb_upload_->GetGPUVirtualAddress() + kCbSlotBytes * slot);
 
         auto gpu_desc = [&](UINT idx) {
             D3D12_GPU_DESCRIPTOR_HANDLE h = desc_heap_->GetGPUDescriptorHandleForHeapStart();
@@ -449,9 +462,7 @@ public:
         cmd_list_->Dispatch(gx, gy, 1);
 
         const bool do_preview =
-            settings.desktop_preview_mode != static_cast<int32_t>(DesktopPreviewMode::Off) &&
-            is_rgba8_copy_compatible(bb_desc.Format) &&
-            bb_desc.SampleDesc.Count == 1;
+            settings.desktop_preview_mode != static_cast<int32_t>(DesktopPreviewMode::Off) && pso_blit_;
         if (do_preview) {
             D3D12_RESOURCE_BARRIER b[2] = {
                 make_transition(shared_left_[slot].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
@@ -466,17 +477,34 @@ public:
             cmd_list_->SetComputeRootDescriptorTable(2, gpu_desc(prev_uav_base));
             cmd_list_->Dispatch((color_w + 7u) / 8u, (color_h + 7u) / 8u, 1);
 
-            D3D12_RESOURCE_BARRIER copy_in[2] = {
-                make_transition(preview_tex_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                make_transition(backbuffer, bb_d3d_state, D3D12_RESOURCE_STATE_COPY_DEST),
+            // The preview texture is RGBA8 and the back buffer may be BGRA8 or 10-bit, which a copy
+            // cannot convert, so the preview is drawn. Outside Present the back buffer already is a
+            // render target.
+            const UINT draw_barriers = from_present ? 2u : 1u;
+            D3D12_RESOURCE_BARRIER draw_in[2] = {
+                make_transition(preview_tex_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                make_transition(backbuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET),
             };
-            cmd_list_->ResourceBarrier(2, copy_in);
-            cmd_list_->CopyResource(backbuffer, preview_tex_.Get());
-            D3D12_RESOURCE_BARRIER copy_out[2] = {
-                make_transition(preview_tex_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                make_transition(backbuffer, D3D12_RESOURCE_STATE_COPY_DEST, bb_d3d_state),
+            cmd_list_->ResourceBarrier(draw_barriers, draw_in);
+
+            const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
+            device_->CreateRenderTargetView(backbuffer, nullptr, rtv);
+            const D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(color_w), static_cast<float>(color_h), 0.0f, 1.0f };
+            const D3D12_RECT scissor{ 0, 0, static_cast<LONG>(color_w), static_cast<LONG>(color_h) };
+            cmd_list_->SetPipelineState(pso_blit_.Get());
+            cmd_list_->SetGraphicsRootSignature(root_sig_.Get());
+            cmd_list_->SetGraphicsRootDescriptorTable(1, gpu_desc(kBlitSrvSlot));
+            cmd_list_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+            cmd_list_->RSSetViewports(1, &vp);
+            cmd_list_->RSSetScissorRects(1, &scissor);
+            cmd_list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            cmd_list_->DrawInstanced(3, 1, 0, 0);
+
+            D3D12_RESOURCE_BARRIER draw_out[2] = {
+                make_transition(preview_tex_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                make_transition(backbuffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT),
             };
-            cmd_list_->ResourceBarrier(2, copy_out);
+            cmd_list_->ResourceBarrier(draw_barriers, draw_out);
         }
 
         // Cross-process / D3D11-interop requires shared D3D12 outputs in COMMON state before signaling.
@@ -531,14 +559,16 @@ public:
     }
 
 private:
-    void wait_gpu_idle() {
-        if (shared_fence_ && fence_event_ && frame_counter_ > 0) {
-            if (shared_fence_->GetCompletedValue() < frame_counter_) {
-                shared_fence_->SetEventOnCompletion(frame_counter_, fence_event_.get());
-                WaitForSingleObject(fence_event_.get(), 500);
-            }
+    // Blocks until the GPU has finished the frame with this number. The command allocator, the
+    // constants and the textures of a frame must not be reused or released before that.
+    void wait_for_frame(uint64_t frame) {
+        if (shared_fence_ && shared_fence_->GetCompletedValue() < frame) {
+            // With a null event the call returns once the fence has reached the value.
+            shared_fence_->SetEventOnCompletion(frame, nullptr);
         }
     }
+
+    void wait_gpu_idle() { wait_for_frame(frame_counter_); }
 
     D3D12_CPU_DESCRIPTOR_HANDLE cpu_desc(UINT idx) const {
         D3D12_CPU_DESCRIPTOR_HANDLE h = desc_heap_->GetCPUDescriptorHandleForHeapStart();
@@ -600,6 +630,34 @@ private:
         if (align_tex_) {
             write_uav(kAlignUavSlot, align_tex_.Get(), DXGI_FORMAT_R8G8_UNORM);
         }
+        write_srv(kBlitSrvSlot, preview_tex_.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+
+    // The pipeline that draws the preview is tied to the format of the render target.
+    void create_blit_pipeline(DXGI_FORMAT target_fmt) {
+        pso_blit_.Reset();
+        blit_fmt_ = target_fmt;
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+        pd.pRootSignature = root_sig_.Get();
+        pd.VS = { blit_vs_->GetBufferPointer(), blit_vs_->GetBufferSize() };
+        pd.PS = { blit_ps_->GetBufferPointer(), blit_ps_->GetBufferSize() };
+        D3D12_RENDER_TARGET_BLEND_DESC& blend = pd.BlendState.RenderTarget[0];
+        blend.SrcBlend = blend.SrcBlendAlpha = D3D12_BLEND_ONE;
+        blend.DestBlend = blend.DestBlendAlpha = D3D12_BLEND_ZERO;
+        blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        blend.LogicOp = D3D12_LOGIC_OP_NOOP;
+        blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        pd.SampleMask = UINT_MAX;
+        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.NumRenderTargets = 1;
+        pd.RTVFormats[0] = target_fmt;
+        pd.SampleDesc.Count = 1;
+        if (FAILED(device_->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso_blit_)))) {
+            reshade::log::message(reshade::log::level::warning,
+                "[DepthXR] The desktop preview stays off. It cannot be drawn in the format of the game's back buffer.");
+        }
     }
 
     bool create_tex2d(
@@ -632,6 +690,9 @@ private:
 
         wait_gpu_idle();
         release_sized_resources();
+        if (blit_fmt_ != color_fmt) {
+            create_blit_pipeline(color_fmt);
+        }
 
         if (!create_tex2d(color_w, color_h, color_fmt, D3D12_RESOURCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, color_copy_) ||
             !create_tex2d(out_w, out_h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, prep_depth_) ||
@@ -728,6 +789,11 @@ private:
     ComPtr<ID3D12PipelineState> pso_inpaint_;
     ComPtr<ID3D12PipelineState> pso_preview_;
     ComPtr<ID3D12PipelineState> pso_align_;
+    ComPtr<ID3DBlob> blit_vs_;
+    ComPtr<ID3DBlob> blit_ps_;
+    ComPtr<ID3D12DescriptorHeap> rtv_heap_;
+    ComPtr<ID3D12PipelineState> pso_blit_;
+    DXGI_FORMAT blit_fmt_ = DXGI_FORMAT_UNKNOWN;
     ComPtr<ID3D12Resource> align_tex_;
     ComPtr<ID3D12Resource> align_readback_;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT align_footprint_{};
@@ -741,7 +807,6 @@ private:
 
     ComPtr<ID3D12Fence> shared_fence_;
     UniqueHandle fence_handle_;
-    UniqueHandle fence_event_;
     uint64_t slot_fence_val_[kRingSlots] = {};
 
     ComPtr<ID3D12Resource> color_copy_;

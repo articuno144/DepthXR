@@ -11,21 +11,6 @@ namespace depthxr {
 
 namespace {
 
-const char* kFullscreenBlitHlsl = R"(
-Texture2D<float4> gBlitTex : register(t0);
-SamplerState gBlitSamp : register(s0);
-struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
-VSOut VS_Full(uint vid : SV_VertexID) {
-    VSOut o;
-    o.uv = float2((vid << 1) & 2, vid & 2);
-    o.pos = float4(o.uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
-    return o;
-}
-float4 PS_Full(VSOut i) : SV_Target {
-    return gBlitTex.SampleLevel(gBlitSamp, i.uv, 0);
-}
-)";
-
 class StereoDibrD3D11 final : public IStereoDibrEngine {
 public:
     ~StereoDibrD3D11() override { shutdown(); }
@@ -102,9 +87,8 @@ public:
         align_copy_frame_ = 0;
         last_align_dispatch_frame_ = 0;
 
-        ComPtr<ID3DBlob> b_vs, b_ps, b_err;
-        if (SUCCEEDED(D3DCompile(kFullscreenBlitHlsl, std::strlen(kFullscreenBlitHlsl), "blit.hlsl", nullptr, nullptr, "VS_Full", "vs_5_0", 0, 0, &b_vs, &b_err)) &&
-            SUCCEEDED(D3DCompile(kFullscreenBlitHlsl, std::strlen(kFullscreenBlitHlsl), "blit.hlsl", nullptr, nullptr, "PS_Full", "ps_5_0", 0, 0, &b_ps, &b_err))) {
+        ComPtr<ID3DBlob> b_vs, b_ps;
+        if (compile_blit_shader("VS_Full", "vs_5_0", b_vs) && compile_blit_shader("PS_Full", "ps_5_0", b_ps)) {
             device_->CreateVertexShader(b_vs->GetBufferPointer(), b_vs->GetBufferSize(), nullptr, &vs_blit_);
             device_->CreatePixelShader(b_ps->GetBufferPointer(), b_ps->GetBufferSize(), nullptr, &ps_blit_);
         }

@@ -119,6 +119,29 @@ inline bool compile_stereo_cs(
     return true;
 }
 
+// One clockwise triangle that covers the screen and samples t0 with s0. Both engines draw the
+// desktop preview onto the back buffer with it.
+inline constexpr char kFullscreenBlitHlsl[] = R"(
+Texture2D<float4> gBlitTex : register(t0);
+SamplerState gBlitSamp : register(s0);
+struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+VSOut VS_Full(uint vid : SV_VertexID) {
+    VSOut o;
+    o.uv = float2((vid << 1) & 2, vid & 2);
+    o.pos = float4(o.uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
+    return o;
+}
+float4 PS_Full(VSOut i) : SV_Target {
+    return gBlitTex.SampleLevel(gBlitSamp, i.uv, 0);
+}
+)";
+
+inline bool compile_blit_shader(const char* entry, const char* target, Microsoft::WRL::ComPtr<ID3DBlob>& out_blob) {
+    return SUCCEEDED(D3DCompile(
+        kFullscreenBlitHlsl, sizeof(kFullscreenBlitHlsl) - 1, "blit.hlsl",
+        nullptr, nullptr, entry, target, 0, 0, &out_blob, nullptr));
+}
+
 inline bool resolve_reversed_z(const SelectedDepthResult& depth, const StereoSettings& settings) noexcept {
     if (settings.depth_convention == static_cast<int32_t>(DepthConvention::StandardZ)) {
         return false;
