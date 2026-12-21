@@ -481,9 +481,8 @@ int main(int argc, char** argv) {
     depthxr::FlipOverride live_flip_x = depthxr::FlipOverride::Auto;
     depthxr::FlipOverride live_flip_y = depthxr::FlipOverride::Auto;
     bool live_swap_eyes_toggle = false;
-    // What the backend reported it last used, so [X] and [Y] flip what the user is looking at.
-    bool effective_flip_x = false;
-    bool effective_flip_y = false;
+    bool effective_flip_x = (init_cfg.flip_x_override == depthxr::FlipOverride::On);
+    bool effective_flip_y = (init_cfg.flip_y_override == depthxr::FlipOverride::On);
 
     while (g_running.load(std::memory_order_acquire)) {
         bool local_reconnect_req = false;
@@ -708,9 +707,9 @@ int main(int argc, char** argv) {
             }
             depthxr::HeadsetTelemetry telemetry{};
             if (backend->submit_stereo_frame(submit_input, telemetry)) {
-                effective_flip_x = telemetry.effective_flip_x;
-                effective_flip_y = telemetry.effective_flip_y;
                 if (telemetry.session_active) {
+                    effective_flip_x = telemetry.effective_flip_x;
+                    effective_flip_y = telemetry.effective_flip_y;
                     submitted_xr_frames += 1;
                 }
                 if (is_new_game_frame && telemetry.session_active) {
