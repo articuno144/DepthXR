@@ -820,6 +820,7 @@ void PicoSpaceProOpenXRBackend::destroy_flip_resources() {
     flip_temp_tex_.Reset();
     flip_cb_.Reset();
     flip_cs_.Reset();
+    flip_shader_failed_ = false;
     flip_w_ = flip_h_ = 0;
     flip_fmt_ = DXGI_FORMAT_UNKNOWN;
 }
