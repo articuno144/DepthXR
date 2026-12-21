@@ -594,11 +594,11 @@ void PicoSpaceProOpenXRBackend::poll_xr_events() {
     for (;;) {
         XrEventDataBuffer ev{ XR_TYPE_EVENT_DATA_BUFFER };
         const XrResult r = xrPollEvent(xr_instance_, &ev);
-        if (r == XR_EVENT_UNAVAILABLE) {
-            return;
-        }
         if (XR_FAILED(r)) {
             mark_session_lost("xrPollEvent failed: " + xr_result_str(xr_instance_, r));
+            return;
+        }
+        if (r != XR_SUCCESS) {
             return;
         }
 
