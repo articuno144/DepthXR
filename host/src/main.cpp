@@ -3,6 +3,7 @@
 #include "backends/pico_space_pro_openxr.hpp"
 
 #include <depthxr/headset_backend.hpp>
+#include <depthxr/headset_profile.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -240,6 +241,7 @@ int main(int argc, char** argv) {
     bool eager_session = false;
     bool no_register = false;
     depthxr::BackendInitConfig init_cfg;
+    std::string profile_json_path;
     uint64_t exit_after_frames = 0;
     uint64_t exit_after_depth_frames = 0;
     double timeout_sec = 0.0;
@@ -292,7 +294,7 @@ int main(int argc, char** argv) {
             backend_id = value;
         } else if (arg == "--profile") {
             if (!take_value()) return kExitUsage;
-            init_cfg.custom_profile_json_path = value;
+            profile_json_path = value;
         } else if (arg == "--plugin") {
             if (!take_value()) return kExitUsage;
             load_external_plugin(value);
@@ -368,6 +370,17 @@ int main(int argc, char** argv) {
         return kExitUsage;
     }
 
+    if (!profile_json_path.empty()) {
+        depthxr::HeadsetProfile loaded = backend->profile();
+        std::string perr;
+        if (!depthxr::load_headset_profile_from_json(profile_json_path, loaded, perr)) {
+            std::fprintf(stderr, "[DepthXRHost] Cannot use --profile %s: %s\n",
+                profile_json_path.c_str(), perr.c_str());
+            return kExitUsage;
+        }
+        init_cfg.profile_override = loaded;
+    }
+
     if (probe_only) {
         std::string details;
         const bool ok = backend->probe_runtime(details);
@@ -416,11 +429,13 @@ int main(int argc, char** argv) {
 
     std::printf("=================================================================\n");
     std::printf("  DepthXRHost v" DEPTHXR_VERSION "  |  Backend: %s\n", backend->display_name().c_str());
+    const depthxr::HeadsetProfile& banner_profile =
+        init_cfg.profile_override.has_value() ? *init_cfg.profile_override : backend->profile();
     std::printf("  Target Profile: %s (%ux%u per eye @ %.0f Hz)\n",
-        backend->profile().display_name.c_str(),
-        backend->profile().caps.per_eye_width,
-        backend->profile().caps.per_eye_height,
-        backend->profile().caps.preferred_refresh_hz);
+        banner_profile.display_name.c_str(),
+        banner_profile.caps.per_eye_width,
+        banner_profile.caps.per_eye_height,
+        banner_profile.caps.preferred_refresh_hz);
     std::printf("  Mode: %s | %s\n",
         eager_session ? "Eager OpenXR" : "On-Demand (headset stays free until game starts)",
         auto_exit ? "Auto-Exit on game close" : "Persistent Standby");

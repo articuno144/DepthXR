@@ -7,6 +7,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -53,11 +54,12 @@ struct HeadsetTelemetry {
 
 struct BackendInitConfig {
     std::string application_name = "DepthXR";
-    std::string custom_profile_json_path;
+    // Set from --profile. The host reads the file once, before it prints the startup banner, so
+    // the backend never parses it again on a reconnect.
+    std::optional<HeadsetProfile> profile_override;
     bool prefer_curved_cylinder = false;
     bool prefer_overlay_window = true;
     bool prefer_passthrough_blend = true;
-    bool enable_srgb_swapchain = true;
     bool enable_pose_feedback = true;
     FlipOverride flip_x_override = FlipOverride::Auto;
     FlipOverride flip_y_override = FlipOverride::Auto;
@@ -130,7 +132,7 @@ private:
 // linkage, but it hands over a C++ registry and std::function factories that build objects with
 // virtual methods and std::string members, so a plugin has to be built with the same toolchain,
 // standard library and runtime flavour as the host. This is not a stable C ABI.
-constexpr uint32_t kHeadsetPluginApiVersion = 1u;
+constexpr uint32_t kHeadsetPluginApiVersion = 2u;
 using RegisterExternalBackendsFn = void(*)(HeadsetBackendRegistry* registry, uint32_t api_version);
 
 }

@@ -317,11 +317,8 @@ bool PicoSpaceProOpenXRBackend::initialize(
         return false;
     }
 
-    if (!cfg.custom_profile_json_path.empty()) {
-        std::string perr;
-        if (!load_headset_profile_from_json(cfg.custom_profile_json_path, profile_, perr)) {
-            std::fprintf(stderr, "[PicoSpaceProOpenXR] Profile load warning: %s (using built-in PICO Space Pro profile)\n", perr.c_str());
-        }
+    if (cfg.profile_override.has_value()) {
+        profile_ = *cfg.profile_override;
     }
 
     uint32_t ext_count = 0;
