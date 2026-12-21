@@ -104,6 +104,12 @@ float ComputeDisparityPx(float linDepth01, float widthF)
     return clamp(parallaxPx, -maxPx * 0.60f, maxPx);
 }
 
+// The shift of the HUD, in pixels. As for the scene, a positive shift is behind the screen.
+float HudDisparityPx(float widthF)
+{
+    return gHudParallaxOffset * 0.01f * widthF;
+}
+
 float3 SoftTonemapSDR(float3 c)
 {
     float peak = max(c.r, max(c.g, c.b));
@@ -317,7 +323,7 @@ void CS_PrepareDepth(uint3 dtid : SV_DispatchThreadID)
     }
 
     float dispPx = (hudMask > 0.5f)
-        ? (gHudParallaxOffset * float(gOutSize.x) * 0.01f)
+        ? HudDisparityPx(float(gOutSize.x))
         : ComputeDisparityPx(effectiveLin, float(gOutSize.x));
 
     float edgeMargin = min(uv.x, 1.0f - uv.x);
@@ -433,7 +439,8 @@ void CS_StereoSynthesize(
     float invW    = 1.0f / max(widthF, 1.0f);
     float invH    = 1.0f / max(heightF, 1.0f);
 
-    int searchRadius = int(ceil(MaxDisparityPx(widthF))) + kSearchMarginPx;
+    float widestShiftPx = max(MaxDisparityPx(widthF), abs(HudDisparityPx(widthF)));
+    int searchRadius = min(int(ceil(widestShiftPx)) + kSearchMarginPx, kMaxSearchRadius);
 
     int groupBaseX  = int(gid.x) * 64;
     int tileOriginX = groupBaseX - searchRadius;
@@ -457,8 +464,8 @@ void CS_StereoSynthesize(
 
     if (centerInfo.z > 0.5f || gHasValidDepth == 0u)
     {
-        float hudUvL = saturate(uv.x - centerInfo.x * invW);
-        float hudUvR = saturate(uv.x + centerInfo.x * invW);
+        float hudUvL = saturate(uv.x + centerInfo.x * invW);
+        float hudUvR = saturate(uv.x - centerInfo.x * invW);
         float3 colL  = SoftTonemapSDR(gSourceColorTex.SampleLevel(gLinearClamp, float2(hudUvL, uv.y), 0).rgb);
         float3 colR  = SoftTonemapSDR(gSourceColorTex.SampleLevel(gLinearClamp, float2(hudUvR, uv.y), 0).rgb);
         gRawLeftOut[outCoord]  = float4(colL, kHudAlpha);

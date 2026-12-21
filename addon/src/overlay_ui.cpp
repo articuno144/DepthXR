@@ -130,7 +130,7 @@ void draw_depthxr_overlay(AddonUiState& state) {
         ImGui::Checkbox("HUD / 2D UI Protection (Keep UI flat & crisp)", &s.hud_protection);
         if (s.hud_protection) {
             slider("HUD Near-Clip Threshold", s.hud_depth_threshold, limits::hud_depth_threshold, "%.4f");
-            slider("HUD Parallax Offset (%)", s.hud_parallax_offset, limits::hud_parallax_offset, "%.2f%%");
+            slider("HUD Parallax Offset (%, + is behind the screen)", s.hud_parallax_offset, limits::hud_parallax_offset, "%.2f%%");
         }
     }
 

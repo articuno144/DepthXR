@@ -752,6 +752,49 @@ void test_shader_scene_beside_a_hud_keeps_its_depth(StereoShaderRig& rig) {
     EXPECT_TRUE(pulled_forward == 0, "Shader gives the scene beside a HUD its own depth, not the HUD's");
 }
 
+void test_shader_hud_parallax_moves_the_hud_as_one_piece(StereoShaderRig& rig) {
+    constexpr uint32_t W = 1024, H = 64;
+    constexpr uint32_t kHudX0 = 400, kHudX1 = 464, kRow = 32;
+    // A HUD panel whose red channel numbers its columns, on a wall at the convergence plane.
+    ShaderScene scene;
+    scene.width = W;
+    scene.height = H;
+    scene.color.assign(W * H, pack_rgb(128, 128, 128));
+    scene.depth.assign(W * H, raw_depth_of(0.35f));
+    for (uint32_t y = 8; y < 56; ++y) {
+        for (uint32_t x = kHudX0; x < kHudX1; ++x) {
+            const int code = 40 + 3 * static_cast<int>(x - kHudX0);
+            scene.color[y * W + x] = pack_rgb(code, 255 - code, 30);
+            scene.depth[y * W + x] = 0.0f;
+        }
+    }
+    scene.settings.depth_convention = static_cast<int32_t>(depthxr::DepthConvention::StandardZ);
+    scene.settings.max_disparity_pct = 0.5f;
+    scene.settings.hud_parallax_offset = 1.0f;
+
+    const ShaderFrame frame = rig.render(scene);
+    const float shift = 0.01f * static_cast<float>(W);
+
+    // A positive offset puts the HUD behind the screen like distant scenery: left in the left eye
+    // and right in the right eye. Column c of the panel must show at kHudX0 + c -/+ shift.
+    auto worst_error = [&](const std::vector<uint32_t>& eye, float eye_shift) {
+        float worst = 0.0f;
+        for (uint32_t c = 1; c + 1 < kHudX1 - kHudX0; ++c) {
+            const uint32_t x = static_cast<uint32_t>(std::lround(static_cast<float>(kHudX0 + c) + eye_shift));
+            const uint32_t px = eye[kRow * W + x];
+            const float shown = (blue_of(px) < 60) ? (static_cast<float>(red_of(px)) - 40.0f) / 3.0f : -100.0f;
+            const float want = static_cast<float>(x) - eye_shift - static_cast<float>(kHudX0);
+            worst = std::max(worst, std::fabs(shown - want));
+        }
+        return worst;
+    };
+    const float left_error = worst_error(frame.left, -shift);
+    const float right_error = worst_error(frame.right, +shift);
+    std::printf("  HUD moved by %.2f px: worst column error left eye %.2f, right eye %.2f\n", shift, left_error, right_error);
+    EXPECT_TRUE(left_error < 0.6f && right_error < 0.6f,
+        "Shader moves a HUD with a parallax offset as one piece, behind the screen for a positive offset");
+}
+
 void test_auto_depth_aligner_and_lens_distortion(depthxr::test::StereoShaderRig& rig) {
     constexpr uint32_t W = depthxr::DepthAligner::kGridWidth;
     constexpr uint32_t H = depthxr::DepthAligner::kGridHeight;
@@ -970,6 +1013,7 @@ int main() {
         test_shader_wide_disparity_reaches_the_far_field(rig);
         test_shader_hud_is_left_alone_and_fills_no_hole(rig);
         test_shader_scene_beside_a_hud_keeps_its_depth(rig);
+        test_shader_hud_parallax_moves_the_hud_as_one_piece(rig);
     }
     test_auto_depth_aligner_and_lens_distortion(rig);
 
