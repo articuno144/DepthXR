@@ -207,7 +207,7 @@ void print_usage() {
         "  --no-pose-feedback       Disable head micro-parallax pose feedback to the game add-on\n"
         "  --no-register            Do not record this exe in HKCU\\Software\\DepthXR\\HostPath (for tests)\n"
         "  --dump-dir <dir>         Optional directory for diagnostic frame dumps\n"
-        "  --exit-after-frames <N>        Submit N frames to the runtime and exit cleanly (no game needed)\n"
+        "  --exit-after-frames <N>        Submit N frames to the runtime and exit cleanly (needs --eager-session without a game)\n"
         "  --exit-after-depth-frames <N>  Submit N game frames with an active 3D depth buffer and exit cleanly\n"
         "  --timeout-sec <S>              Exit with code 4 after S seconds, whatever the host is doing (0 = never)\n"
         "  --help                   Show this help message\n"
@@ -264,11 +264,17 @@ int main(int argc, char** argv) {
             if (!take_value()) return false;
             char* end = nullptr;
             const double v = std::strtod(value, &end);
-            if (end == value || *end != '\0' || !std::isfinite(v) || v < lo || v > hi) {
+            if (end == value || *end != '\0' || !std::isfinite(v)) {
                 report_bad_argument(arg + " " + value, "Invalid value for option");
                 return false;
             }
-            out = static_cast<float>(v);
+            const double clamped = std::clamp(v, static_cast<double>(lo), static_cast<double>(hi));
+            if (clamped != v) {
+                std::fprintf(stderr, "[DepthXRHost] %s %s is outside %.2f..%.2f, using %.2f.\n",
+                    arg.c_str(), value, lo, hi, clamped);
+                std::fflush(stderr);
+            }
+            out = static_cast<float>(clamped);
             return true;
         };
         auto take_count = [&](uint64_t& out) {
@@ -537,8 +543,11 @@ int main(int argc, char** argv) {
         if (timeout_sec > 0.0) {
             const double elapsed = std::chrono::duration<double>(now_tp - start_tp).count();
             if (elapsed >= timeout_sec) {
-                std::printf("[DepthXRHost] Timeout %.1fs reached (submitted %llu frames).\n",
-                    timeout_sec, static_cast<unsigned long long>(submitted_frames));
+                std::printf("[DepthXRHost] Timeout %.1fs reached (xr=%llu, game=%llu, depth=%llu).\n",
+                    timeout_sec,
+                    static_cast<unsigned long long>(submitted_xr_frames),
+                    static_cast<unsigned long long>(submitted_frames),
+                    static_cast<unsigned long long>(submitted_depth_frames));
                 exit_code = kExitTimeout;
                 break;
             }
