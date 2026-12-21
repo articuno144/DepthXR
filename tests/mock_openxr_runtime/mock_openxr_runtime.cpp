@@ -16,6 +16,7 @@
 //   DEPTHXR_MOCK_NO_RGBA8=1               list only BGRA swapchain formats
 //   DEPTHXR_MOCK_NO_CYLINDER=1            do not list XR_KHR_composition_layer_cylinder
 //   DEPTHXR_MOCK_FOREIGN_LUID=1           require an adapter LUID no adapter has, and feature level 12_1
+//   DEPTHXR_MOCK_FAIL_WAIT_AFTER=<N>      fail the Nth xrWaitSwapchainImage, leaving its image acquired
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -90,6 +91,8 @@ struct MockState {
     uint64_t lose_session_after = 0;
     uint64_t lose_instance_after = 0;
     uint64_t exit_after = 0;
+    uint64_t fail_wait_after = 0;
+    uint64_t image_waits = 0;
 
     ComPtr<ID3D11Device> d3d11_device;
     ComPtr<ID3D11DeviceContext> d3d11_context;
@@ -270,6 +273,8 @@ XrResult XRAPI_CALL mock_xrCreateInstance(const XrInstanceCreateInfo* info, XrIn
     g_mock.lose_session_after = env_count("DEPTHXR_MOCK_LOSE_SESSION_AFTER");
     g_mock.lose_instance_after = env_count("DEPTHXR_MOCK_LOSE_INSTANCE_AFTER");
     g_mock.exit_after = env_count("DEPTHXR_MOCK_EXIT_AFTER");
+    g_mock.fail_wait_after = env_count("DEPTHXR_MOCK_FAIL_WAIT_AFTER");
+    g_mock.image_waits = 0;
     g_mock.frames_ended = 0;
     g_mock.stereo_quad_frames = 0;
     g_mock.stereo_cylinder_frames = 0;
@@ -600,6 +605,11 @@ XrResult XRAPI_CALL mock_xrWaitSwapchainImage(XrSwapchain sc_h, const XrSwapchai
     auto it = g_mock.swapchains.find(reinterpret_cast<uintptr_t>(sc_h));
     if (it == g_mock.swapchains.end()) return XR_ERROR_HANDLE_INVALID;
     if (!it->second.image_acquired) return XR_ERROR_CALL_ORDER_INVALID;
+    g_mock.image_waits += 1;
+    if (g_mock.fail_wait_after != 0 && g_mock.image_waits == g_mock.fail_wait_after) {
+        std::fprintf(stderr, "[MockOpenXR] scripted xrWaitSwapchainImage failure, image stays acquired\n");
+        return XR_ERROR_RUNTIME_FAILURE;
+    }
     it->second.image_waited = true;
     return XR_SUCCESS;
 }
