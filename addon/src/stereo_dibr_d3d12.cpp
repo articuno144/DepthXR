@@ -275,9 +275,8 @@ public:
         const uint32_t color_h = bb_desc.Height;
         if (color_w < 64 || color_h < 64) return res;
 
-        const float scale = std::clamp(settings.output_scale, 0.5f, 1.0f);
-        const uint32_t out_w = std::max<uint32_t>(64u, static_cast<uint32_t>(color_w * scale) & ~1u);
-        const uint32_t out_h = std::max<uint32_t>(64u, static_cast<uint32_t>(color_h * scale) & ~1u);
+        const uint32_t out_w = std::max<uint32_t>(64u, static_cast<uint32_t>(color_w * settings.output_scale) & ~1u);
+        const uint32_t out_h = std::max<uint32_t>(64u, static_cast<uint32_t>(color_h * settings.output_scale) & ~1u);
 
         if (!ensure_color_and_output_resources(color_w, color_h, bb_desc.Format, out_w, out_h)) {
             return res;

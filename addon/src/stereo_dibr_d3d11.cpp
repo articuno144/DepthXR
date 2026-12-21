@@ -196,9 +196,8 @@ public:
             return res;
         }
 
-        const float scale = std::clamp(settings.output_scale, 0.5f, 1.0f);
-        const uint32_t out_w = std::max<uint32_t>(64u, static_cast<uint32_t>(bb_desc.Width * scale) & ~1u);
-        const uint32_t out_h = std::max<uint32_t>(64u, static_cast<uint32_t>(bb_desc.Height * scale) & ~1u);
+        const uint32_t out_w = std::max<uint32_t>(64u, static_cast<uint32_t>(bb_desc.Width * settings.output_scale) & ~1u);
+        const uint32_t out_h = std::max<uint32_t>(64u, static_cast<uint32_t>(bb_desc.Height * settings.output_scale) & ~1u);
 
         if (!ensure_color_and_output_resources(bb_desc.Width, bb_desc.Height, bb_desc.Format, out_w, out_h)) {
             return res;
