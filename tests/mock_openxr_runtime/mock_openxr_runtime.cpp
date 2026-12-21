@@ -753,7 +753,8 @@ XrResult XRAPI_CALL mock_xrEndFrame(XrSession, const XrFrameEndInfo* fei) {
             g_mock.stereo_quad_frames += 1;
         }
 
-        // Dump sample frames on a clean time cadence (every 2.5s, up to 16 snapshots) so studio splash screens never starve 3D gameplay captures
+        // Snapshots are spaced in time, not in frames, so a long run is sampled across its
+        // whole length rather than filling the cap in its first second.
         const auto now_tp = std::chrono::steady_clock::now();
         const double since_dump = std::chrono::duration<double>(now_tp - g_mock.last_dump_tp).count();
         if (!g_mock.dump_dir.empty() &&

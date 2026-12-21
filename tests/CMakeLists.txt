@@ -43,9 +43,9 @@ set_target_properties(depthxr_mock_openxr PROPERTIES
     OUTPUT_NAME "depthxr_mock_openxr"
 )
 
-# Generate OpenXR runtime manifest JSON next to the built DLL. file(GENERATE) writes one
-# file per configuration, so the output path must carry the configuration for multi-config
-# generators; $<TARGET_FILE_DIR:...> does and ${CMAKE_BINARY_DIR}/bin does not.
+# The runtime manifest, next to the DLL it names. file(GENERATE) writes one file per
+# configuration, so the output path has to carry the configuration, which $<TARGET_FILE_DIR:...>
+# does and ${CMAKE_BINARY_DIR}/bin does not.
 file(GENERATE
     OUTPUT "$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json"
     CONTENT "{\n  \"file_format_version\": \"1.0.0\",\n  \"runtime\": {\n    \"name\": \"DepthXR PICO Space Pro OpenXR Loopback\",\n    \"library_path\": \"$<TARGET_FILE:depthxr_mock_openxr>\"\n  }\n}\n"

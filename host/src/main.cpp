@@ -10,7 +10,6 @@
 #include <chrono>
 #include <cmath>
 #include <conio.h>
-#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -30,12 +29,10 @@ constexpr int kExitTimeout = 4;
 std::atomic<bool> g_running{ true };
 std::atomic<bool> g_shutdown_done{ false };
 
-void signal_handler(int) {
-    g_running.store(false, std::memory_order_release);
-}
-
-// Window close, Ctrl+Break, logoff and shutdown do not raise a signal, and Windows kills the
-// process once this returns, so it waits for the main loop to release the headset first.
+// This handler runs before the CRT's own, which is the one that would raise SIGINT, and returning
+// TRUE stops the chain there, so every console event arrives here and none of them as a signal.
+// Windows kills the process once this returns, so it waits for the main loop to release the
+// headset first.
 BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
     switch (ctrl_type) {
     case CTRL_C_EVENT:
@@ -226,7 +223,6 @@ void report_bad_argument(const std::string& arg, const char* why) {
 }
 
 int main(int argc, char** argv) {
-    std::signal(SIGINT, signal_handler);
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 
     disable_console_quick_edit();
@@ -615,7 +611,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Auto-exit also applies with --eager-session, where the backend stays initialized.
         if (auto_exit && !has_frame && !producer_alive) {
             const double since_start = std::chrono::duration<double>(now_tp - start_tp).count();
             if (ever_saw_game || since_start >= 25.0) {
@@ -639,8 +634,6 @@ int main(int argc, char** argv) {
 
         if (!backend_initialized) {
             if (has_frame || (eager_session && consumer.ensure_default_device())) {
-                // A runtime that is missing, or that rejects this configuration, fails the same
-                // way every time, so the gap widens instead of asking twice a second forever.
                 const double retry_gap_sec = std::min(30.0,
                     1.5 * static_cast<double>(1 << std::min(consecutive_init_failures, 5)));
                 const bool retry_ready = !last_retry_tp.has_value() ||

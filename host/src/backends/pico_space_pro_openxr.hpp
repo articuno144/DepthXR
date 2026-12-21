@@ -63,8 +63,6 @@ private:
     HeadsetProfile profile_;
     BackendInitConfig cfg_;
 
-    // The consumer drops its own references when it recreates the device, so the backend holds
-    // these for as long as it uses them instead of relying on the runtime to keep them alive.
     Microsoft::WRL::ComPtr<ID3D11Device> d3d11_device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> d3d11_context_;
 

@@ -716,8 +716,6 @@ bool PicoSpaceProOpenXRBackend::ensure_swapchains(uint32_t width, uint32_t heigh
 }
 
 void PicoSpaceProOpenXRBackend::destroy_swapchains() {
-    // Destroy results are dropped on purpose: the handles go away either way and the caller has
-    // nothing left to do about a failure here.
     if (left_sc_.handle != XR_NULL_HANDLE) {
         xrDestroySwapchain(left_sc_.handle);
         left_sc_.handle = XR_NULL_HANDLE;
@@ -735,7 +733,6 @@ void PicoSpaceProOpenXRBackend::destroy_swapchains() {
 }
 
 bool PicoSpaceProOpenXRBackend::flip_warning_ready() {
-    // These two warnings sit on the per-eye copy path, so without a gate they print twice a frame.
     const auto now = std::chrono::steady_clock::now();
     if (std::chrono::duration<double>(now - last_flip_warn_tp_).count() < 5.0) return false;
     last_flip_warn_tp_ = now;
@@ -933,9 +930,6 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
     if (has_valid_input) {
         std::string sc_err;
         if (!ensure_swapchains(frame.width, frame.height, frame.dxgi_format, sc_err)) {
-            // A runtime that rejects this size or format will reject it again, so dropping the
-            // session here would only flip the headset in and out. The session stays up and the
-            // frame is skipped.
             swapchains_ready = false;
             if (sc_err != swapchain_error_) {
                 swapchain_error_ = sc_err;
@@ -1097,8 +1091,6 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
             const XrQuaternionf q_yaw{ 0.0f, std::sin(recenter_yaw_ * 0.5f), 0.0f, std::cos(recenter_yaw_ * 0.5f) };
 
             if (use_cyl) {
-                // radius * centralAngle is the physical screen width, so the radius is what
-                // gets clamped. Clamping the angle instead would resize the screen.
                 const float min_radius = std::max(1.2f, screen_w / 2.2f);
                 const float max_radius = std::max(min_radius, std::min(12.0f, screen_w / 0.25f));
                 const float radius = std::clamp(frame.screen.curve_radius_m, min_radius, max_radius);
