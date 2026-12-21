@@ -143,6 +143,11 @@ bool DesktopPreviewBackend::submit_stereo_frame(
         {
             if (dump_png_pair(frame, new_frames_)) {
                 dumps_written_ += 1;
+                if (dumps_written_ == kMaxDumpPairs) {
+                    std::printf("[DepthXRHost] Wrote the last of %u diagnostic frame pairs into %s; no more follow.\n",
+                        kMaxDumpPairs, cfg_.dump_dir.c_str());
+                    std::fflush(stdout);
+                }
             }
         }
     }
