@@ -77,12 +77,6 @@ inline DXGI_FORMAT to_color_srv_dxgi(DXGI_FORMAT fmt) noexcept {
     }
 }
 
-inline bool is_rgba8_copy_compatible(DXGI_FORMAT fmt) noexcept {
-    return fmt == DXGI_FORMAT_R8G8B8A8_UNORM ||
-           fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
-           fmt == DXGI_FORMAT_R8G8B8A8_TYPELESS;
-}
-
 // Logs why an engine cannot start and returns false, so a failing step reads "return engine_start_failed(...)".
 inline bool engine_start_failed(const char* api_tag, const char* reason) {
     const std::string msg = std::string("[DepthXR] The ") + api_tag + " stereo engine cannot start: " + reason;
@@ -202,8 +196,7 @@ inline void populate_stereo_gpu_cb(
     const DepthAlignmentParams& align,
     const float head_offset_m[3],
     bool has_valid_depth,
-    bool has_history,
-    uint64_t next_frame) noexcept
+    bool has_history) noexcept
 {
     float vp_ox = 0.0f, vp_oy = 0.0f, vp_sx = 1.0f, vp_sy = 1.0f;
     if (has_valid_depth && depth.viewport_w >= 64.0f && depth.viewport_h >= 64.0f && depth_w > 0 && depth_h > 0) {
@@ -240,7 +233,7 @@ inline void populate_stereo_gpu_cb(
     cb.has_valid_depth = has_valid_depth ? 1u : 0u;
     cb.has_history = has_history ? 1u : 0u;
     cb.preview_mode = static_cast<uint32_t>(settings.desktop_preview_mode);
-    cb.frame_index = static_cast<uint32_t>(next_frame);
+    cb._pad_flags = 0u;
     cb.depth_vp_origin[0] = vp_ox;
     cb.depth_vp_origin[1] = vp_oy;
     cb.depth_vp_scale[0] = vp_sx;

@@ -42,7 +42,7 @@ struct StereoGpuCB {
     uint32_t has_valid_depth;
     uint32_t has_history;
     uint32_t preview_mode;
-    uint32_t frame_index;
+    uint32_t _pad_flags;
 
     float depth_vp_origin[2];
     float depth_vp_scale[2];

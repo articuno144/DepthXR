@@ -29,7 +29,7 @@ cbuffer StereoParamsCB : register(b0)
     uint   gHasValidDepth;
     uint   gHasHistory;
     uint   gPreviewMode;
-    uint   gPadFrameIndex;
+    uint   gPadFlags;
 
     float2 gDepthVpOrigin;
     float2 gDepthVpScale;

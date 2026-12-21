@@ -11,6 +11,12 @@ namespace depthxr {
 
 namespace {
 
+bool is_rgba8_copy_compatible(DXGI_FORMAT fmt) noexcept {
+    return fmt == DXGI_FORMAT_R8G8B8A8_UNORM ||
+           fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+           fmt == DXGI_FORMAT_R8G8B8A8_TYPELESS;
+}
+
 class StereoDibrD3D11 final : public IStereoDibrEngine {
 public:
     ~StereoDibrD3D11() override { shutdown(); }
@@ -269,7 +275,7 @@ public:
             populate_stereo_gpu_cb(
                 *static_cast<StereoGpuCB*>(mapped.pData),
                 bb_desc.Width, bb_desc.Height, depth_w, depth_h, out_w, out_h,
-                depth, settings, align, head_offset_m, has_valid_depth, has_history_, next_frame);
+                depth, settings, align, head_offset_m, has_valid_depth, has_history_);
             ctx->Unmap(cb_.Get(), 0);
         }
 
@@ -568,18 +574,18 @@ private:
             }
 
             ComPtr<IDXGIResource1> res_l, res_r;
-            HANDLE hl = nullptr, hr = nullptr;
+            HANDLE left = nullptr, right = nullptr;
             if (FAILED(shared_left_[i].As(&res_l)) ||
-                FAILED(res_l->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &hl)) ||
+                FAILED(res_l->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &left)) ||
                 FAILED(shared_right_[i].As(&res_r)) ||
-                FAILED(res_r->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &hr))) {
-                if (hl) CloseHandle(hl);
-                if (hr) CloseHandle(hr);
+                FAILED(res_r->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &right))) {
+                if (left) CloseHandle(left);
+                if (right) CloseHandle(right);
                 release_sized_resources();
                 return false;
             }
-            shared_left_handles_[i].reset(hl);
-            shared_right_handles_[i].reset(hr);
+            shared_left_handles_[i].reset(left);
+            shared_right_handles_[i].reset(right);
         }
 
         color_w_ = color_w;

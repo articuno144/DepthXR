@@ -364,7 +364,7 @@ public:
         populate_stereo_gpu_cb(
             *reinterpret_cast<StereoGpuCB*>(cb_mapped_ + kCbSlotBytes * slot),
             color_w, color_h, depth_w, depth_h, out_w, out_h,
-            depth, settings, align, head_offset_m, has_valid_depth, has_history_, next_frame);
+            depth, settings, align, head_offset_m, has_valid_depth, has_history_);
 
         if (FAILED(cmd_alloc_[slot]->Reset()) ||
             FAILED(cmd_list_->Reset(cmd_alloc_[slot].Get(), nullptr))) {
@@ -713,16 +713,16 @@ private:
                 release_sized_resources();
                 return false;
             }
-            HANDLE hl = nullptr, hr = nullptr;
-            if (FAILED(device_->CreateSharedHandle(shared_left_[i].Get(), nullptr, GENERIC_ALL, nullptr, &hl)) ||
-                FAILED(device_->CreateSharedHandle(shared_right_[i].Get(), nullptr, GENERIC_ALL, nullptr, &hr))) {
-                if (hl) CloseHandle(hl);
-                if (hr) CloseHandle(hr);
+            HANDLE left = nullptr, right = nullptr;
+            if (FAILED(device_->CreateSharedHandle(shared_left_[i].Get(), nullptr, GENERIC_ALL, nullptr, &left)) ||
+                FAILED(device_->CreateSharedHandle(shared_right_[i].Get(), nullptr, GENERIC_ALL, nullptr, &right))) {
+                if (left) CloseHandle(left);
+                if (right) CloseHandle(right);
                 release_sized_resources();
                 return false;
             }
-            shared_left_handles_[i].reset(hl);
-            shared_right_handles_[i].reset(hr);
+            shared_left_handles_[i].reset(left);
+            shared_right_handles_[i].reset(right);
         }
 
         color_w_ = color_w;
