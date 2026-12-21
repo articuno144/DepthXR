@@ -9,12 +9,14 @@
 #include "stereo_shader_rig.hpp"
 
 #include <d3d11_4.h>
+#include <d3d11shader.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -572,6 +574,76 @@ float raw_depth_of(float lin) {
 // depths of the pixel and of the convergence plane.
 float model_disparity_px(float lin, float convergence, float separation, float width) {
     return (1.0f / (convergence + 0.08f) - 1.0f / (lin + 0.08f)) * 0.0055f * separation * width;
+}
+
+void test_shader_reads_each_constant_where_the_engine_writes_it() {
+    Microsoft::WRL::ComPtr<ID3DBlob> pass, errors;
+    Microsoft::WRL::ComPtr<ID3D11ShaderReflection> reflection;
+    if (FAILED(depthxr::compile_stereo_pass("CS_StereoSynthesize", pass, errors)) ||
+        FAILED(D3DReflect(pass->GetBufferPointer(), pass->GetBufferSize(), IID_PPV_ARGS(&reflection)))) {
+        EXPECT_TRUE(false, "The stereo shader compiles and describes its constants");
+        return;
+    }
+    ID3D11ShaderReflectionConstantBuffer* constants = reflection->GetConstantBufferByName("StereoParamsCB");
+    D3D11_SHADER_BUFFER_DESC buffer{};
+    constants->GetDesc(&buffer);
+
+    struct Field {
+        const char* shader_name;
+        size_t offset;
+        size_t size;
+    };
+#define DEPTHXR_CONSTANT(shader_name, member) \
+    { shader_name, offsetof(depthxr::StereoGpuCB, member), sizeof(depthxr::StereoGpuCB::member) }
+    const Field fields[] = {
+        DEPTHXR_CONSTANT("gColorSize", color_size),
+        DEPTHXR_CONSTANT("gDepthSize", depth_size),
+        DEPTHXR_CONSTANT("gOutSize", out_size),
+        DEPTHXR_CONSTANT("gSeparation", separation),
+        DEPTHXR_CONSTANT("gConvergence", convergence),
+        DEPTHXR_CONSTANT("gMaxDisparityPct", max_disparity_pct),
+        DEPTHXR_CONSTANT("gDepthNear", depth_near),
+        DEPTHXR_CONSTANT("gDepthFar", depth_far),
+        DEPTHXR_CONSTANT("gInpaintStrength", inpaint_strength),
+        DEPTHXR_CONSTANT("gTemporalBlend", temporal_blend),
+        DEPTHXR_CONSTANT("gDepthEdgeThreshold", depth_edge_threshold),
+        DEPTHXR_CONSTANT("gHudDepthThreshold", hud_depth_threshold),
+        DEPTHXR_CONSTANT("gHudParallaxOffset", hud_parallax_offset),
+        DEPTHXR_CONSTANT("gHeadOffsetX", head_offset_x),
+        DEPTHXR_CONSTANT("gHeadOffsetY", head_offset_y),
+        DEPTHXR_CONSTANT("gMicroParallaxStrength", micro_parallax_strength),
+        DEPTHXR_CONSTANT("gEdgeDilationPx", edge_dilation_px),
+        DEPTHXR_CONSTANT("gReversedZ", reversed_z),
+        DEPTHXR_CONSTANT("gLogDepth", log_depth),
+        DEPTHXR_CONSTANT("gFlipDepthY", flip_depth_y),
+        DEPTHXR_CONSTANT("gHudProtection", hud_protection),
+        DEPTHXR_CONSTANT("gHasValidDepth", has_valid_depth),
+        DEPTHXR_CONSTANT("gHasHistory", has_history),
+        DEPTHXR_CONSTANT("gPreviewMode", preview_mode),
+        DEPTHXR_CONSTANT("gPadFlags", _pad_flags),
+        DEPTHXR_CONSTANT("gDepthVpOrigin", depth_vp_origin),
+        DEPTHXR_CONSTANT("gDepthVpScale", depth_vp_scale),
+        DEPTHXR_CONSTANT("gDepthAlignScale", depth_align_scale),
+        DEPTHXR_CONSTANT("gDepthAlignOffset", depth_align_offset),
+        DEPTHXR_CONSTANT("gDepthLensK1", depth_lens_k1),
+        DEPTHXR_CONSTANT("gPadAlign", _pad_align),
+    };
+#undef DEPTHXR_CONSTANT
+
+    int misplaced = 0;
+    for (const Field& field : fields) {
+        D3D11_SHADER_VARIABLE_DESC variable{};
+        const bool declared = SUCCEEDED(constants->GetVariableByName(field.shader_name)->GetDesc(&variable));
+        if (!declared || variable.StartOffset != field.offset || variable.Size != field.size) {
+            std::printf("  %s: the shader reads %u bytes at %u, the engine writes %zu bytes at %zu\n",
+                field.shader_name, variable.Size, variable.StartOffset, field.size, field.offset);
+            ++misplaced;
+        }
+    }
+    std::printf("  Shader constants: %u in %u bytes, the engine writes %zu in %zu bytes, %d misplaced\n",
+        buffer.Variables, buffer.Size, std::size(fields), sizeof(depthxr::StereoGpuCB), misplaced);
+    EXPECT_TRUE(misplaced == 0 && buffer.Variables == std::size(fields) && buffer.Size == sizeof(depthxr::StereoGpuCB),
+        "Shader reads each constant at the byte where the engine writes it");
 }
 
 void test_shader_depth_and_disparity(StereoShaderRig& rig) {
@@ -1261,6 +1333,7 @@ int main() {
     test_profile_store();
     test_headset_profile_and_extensibility();
     test_d3d11_and_d3d12_zero_copy_gpu_interop();
+    test_shader_reads_each_constant_where_the_engine_writes_it();
     depthxr::test::StereoShaderRig rig;
     EXPECT_TRUE(rig.ready(), "The stereo compute shaders compile on a Direct3D 11 device");
     if (rig.ready()) {
