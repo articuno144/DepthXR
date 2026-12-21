@@ -152,14 +152,18 @@ Texture2D<float>    gRawDepthTex   : register(t0);
 Texture2D<float4>   gPrepColorTex  : register(t1);
 RWTexture2D<float4> gPrepDepthOut  : register(u0);
 
+// `uv` runs over the game's viewport, which can be a part of the depth texture.
 float SampleRawDepthViewportOnly(float2 uv)
 {
-    float2 vpUv = gDepthVpOrigin + saturate(uv) * gDepthVpScale;
+    float2 inViewport = saturate(uv);
     if (gFlipDepthY != 0u)
     {
-        vpUv.y = 1.0f - vpUv.y;
+        inViewport.y = 1.0f - inViewport.y;
     }
-    int2 coord = clamp(int2(vpUv * float2(gDepthSize)), int2(0, 0), int2(gDepthSize) - int2(1, 1));
+    float2 depthSize = float2(gDepthSize);
+    int2 firstTexel = int2(round(gDepthVpOrigin * depthSize));
+    int2 lastTexel  = min(int2(round((gDepthVpOrigin + gDepthVpScale) * depthSize)), int2(gDepthSize)) - int2(1, 1);
+    int2 coord = clamp(int2((gDepthVpOrigin + inViewport * gDepthVpScale) * depthSize), firstTexel, lastTexel);
     return gRawDepthTex.Load(int3(coord, 0));
 }
 

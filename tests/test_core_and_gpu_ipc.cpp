@@ -795,6 +795,56 @@ void test_shader_hud_parallax_moves_the_hud_as_one_piece(StereoShaderRig& rig) {
         "Shader moves a HUD with a parallax offset as one piece, behind the screen for a positive offset");
 }
 
+void test_shader_reads_depth_inside_the_viewport_only(StereoShaderRig& rig) {
+    constexpr uint32_t W = 256, H = 128;
+    constexpr uint32_t kDepthW = 512, kDepthH = 256, kViewW = 384, kViewH = 192;
+    const float far_lin = 1.0f, near_lin = 0.30f;
+    const float outside = raw_depth_of(0.02f);
+
+    // The game renders into the top left 384x192 texels of a larger depth texture, as dynamic
+    // resolution does. The picture is far in its upper half and nearer in its lower half. The
+    // texels outside the viewport hold a much nearer depth that must never be read.
+    auto make_scene = [&](bool stored_upside_down) {
+        ShaderScene scene;
+        scene.width = W;
+        scene.height = H;
+        scene.color.assign(W * H, pack_rgb(128, 128, 128));
+        scene.depth_width = kDepthW;
+        scene.depth_height = kDepthH;
+        scene.depth.assign(kDepthW * kDepthH, outside);
+        for (uint32_t y = 0; y < kViewH; ++y) {
+            const bool upper_half = stored_upside_down ? (y >= kViewH / 2) : (y < kViewH / 2);
+            for (uint32_t x = 0; x < kViewW; ++x) {
+                scene.depth[y * kDepthW + x] = raw_depth_of(upper_half ? far_lin : near_lin);
+            }
+        }
+        scene.depth_viewport[2] = static_cast<float>(kViewW);
+        scene.depth_viewport[3] = static_cast<float>(kViewH);
+        scene.settings.depth_convention = static_cast<int32_t>(depthxr::DepthConvention::StandardZ);
+        scene.settings.depth_flip_y = stored_upside_down;
+        return scene;
+    };
+    auto wrong_pixels = [&](const ShaderFrame& frame) {
+        int wrong = 0;
+        for (uint32_t y = 0; y < H; ++y) {
+            // The rows at the step between the halves take the nearer depth by design.
+            if (y >= H / 2 - 4 && y < H / 2 + 4) continue;
+            const float want = (y < H / 2) ? far_lin : near_lin;
+            for (uint32_t x = 0; x < W; ++x) {
+                wrong += (std::fabs(frame.prep[y * W + x][1] - want) > 0.01f);
+            }
+        }
+        return wrong;
+    };
+
+    const int wrong_upright = wrong_pixels(rig.render(make_scene(false)));
+    const int wrong_flipped = wrong_pixels(rig.render(make_scene(true)));
+    std::printf("  Depth in a 384x192 viewport of a 512x256 texture: %d wrong pixels upright, %d flipped\n",
+        wrong_upright, wrong_flipped);
+    EXPECT_TRUE(wrong_upright == 0, "Shader never reads depth from outside the game's viewport");
+    EXPECT_TRUE(wrong_flipped == 0, "Shader flips depth inside the game's viewport");
+}
+
 void test_auto_depth_aligner_and_lens_distortion(depthxr::test::StereoShaderRig& rig) {
     constexpr uint32_t W = depthxr::DepthAligner::kGridWidth;
     constexpr uint32_t H = depthxr::DepthAligner::kGridHeight;
@@ -1014,6 +1064,7 @@ int main() {
         test_shader_hud_is_left_alone_and_fills_no_hole(rig);
         test_shader_scene_beside_a_hud_keeps_its_depth(rig);
         test_shader_hud_parallax_moves_the_hud_as_one_piece(rig);
+        test_shader_reads_depth_inside_the_viewport_only(rig);
     }
     test_auto_depth_aligner_and_lens_distortion(rig);
 
