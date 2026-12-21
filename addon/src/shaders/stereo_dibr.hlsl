@@ -1044,16 +1044,16 @@ RWTexture2D<float2> gAlignDownOut : register(u0);
 [numthreads(8, 8, 1)]
 void CS_DownsampleAlign(uint3 dtid : SV_DispatchThreadID)
 {
-    const uint kAlignW = 320u;
-    const uint kAlignH = 180u;
-    if (dtid.x >= kAlignW || dtid.y >= kAlignH)
+    uint2 gridSize;
+    gAlignDownOut.GetDimensions(gridSize.x, gridSize.y);
+    if (dtid.x >= gridSize.x || dtid.y >= gridSize.y)
         return;
 
-    float2 uv = (float2(dtid.xy) + 0.5f) / float2(float(kAlignW), float(kAlignH));
+    float2 uv = (float2(dtid.xy) + 0.5f) / float2(gridSize);
     float3 col = ClipToDisplayRange(gPrepColorTex.SampleLevel(gLinearClamp, uv, 0).rgb);
     float luma = saturate(dot(col, float3(0.299f, 0.587f, 0.114f)));
 
-    float2 texel = float2(1.0f / float(kAlignW), 1.0f / float(kAlignH));
+    float2 texel = 1.0f / float2(gridSize);
     float d0 = LinearizeDepth(SampleRawDepthViewportOnly(uv));
     float d1 = LinearizeDepth(SampleRawDepthViewportOnly(uv + float2(texel.x * 0.35f, 0.0f)));
     float d2 = LinearizeDepth(SampleRawDepthViewportOnly(uv - float2(texel.x * 0.35f, 0.0f)));
