@@ -7,12 +7,30 @@ namespace depthxr {
 
 enum class DesktopPreviewMode : int32_t {
     Off = 0,
-    FullSBS = 1,
-    HalfSBS = 2,
+    SideBySide = 1,
     Anaglyph = 3,
     DepthMap = 4,
     DisocclusionMask = 5,
 };
+
+// The previews a user can choose, in the order the F10 key and the overlay list them.
+inline constexpr DesktopPreviewMode kDesktopPreviewChoices[] = {
+    DesktopPreviewMode::Off,
+    DesktopPreviewMode::SideBySide,
+    DesktopPreviewMode::Anaglyph,
+    DesktopPreviewMode::DepthMap,
+    DesktopPreviewMode::DisocclusionMask,
+};
+
+// Where `mode` stands in kDesktopPreviewChoices. A value that is no choice counts as Off.
+constexpr int desktop_preview_choice(int32_t mode) noexcept {
+    int choice = 0;
+    for (const DesktopPreviewMode candidate : kDesktopPreviewChoices) {
+        if (static_cast<int32_t>(candidate) == mode) return choice;
+        ++choice;
+    }
+    return 0;
+}
 
 enum class DepthConvention : int32_t {
     Auto = -1,
@@ -160,6 +178,10 @@ inline void sanitize(StereoSettings& s) noexcept {
     s.xr_flip_x = to_flip_override(static_cast<int32_t>(s.xr_flip_x));
     s.xr_flip_y = to_flip_override(static_cast<int32_t>(s.xr_flip_y));
     s.desktop_preview_mode = limits::desktop_preview_mode.clamp(s.desktop_preview_mode);
+    // Up to 1.0.2 there was a second side-by-side preview, 2, which drew the same picture as 1.
+    if (s.desktop_preview_mode == 2) {
+        s.desktop_preview_mode = static_cast<int32_t>(DesktopPreviewMode::SideBySide);
+    }
 }
 
 }

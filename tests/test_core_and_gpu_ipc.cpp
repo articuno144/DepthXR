@@ -102,6 +102,12 @@ void test_profile_store() {
     EXPECT_TRUE(mixed.ignored_keys == std::vector<std::string>({ "enabled", "separation", "edge_dilation_px", "host_exe_path" }),
         "Every wrong-typed key is reported");
 
+    write_text_file(file, "{ \"desktop_preview_mode\": 2 }");
+    loaded = StereoSettings{};
+    ProfileStore::load(file, loaded);
+    EXPECT_TRUE(loaded.desktop_preview_mode == static_cast<int32_t>(depthxr::DesktopPreviewMode::SideBySide),
+        "A profile saved with the second side-by-side preview of older versions loads as side-by-side");
+
     write_text_file(file, "{ \"separation\": 2.0, }");
     loaded = StereoSettings{};
     EXPECT_TRUE(ProfileStore::load(file, loaded).status == ProfileLoad::Status::NotJson && loaded == StereoSettings{},

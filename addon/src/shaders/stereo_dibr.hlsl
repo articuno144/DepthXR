@@ -1002,7 +1002,7 @@ void CS_DesktopPreview(uint3 dtid : SV_DispatchThreadID)
     float2 uv = (float2(dtid.xy) + 0.5f) / float2(gColorSize);
     float3 outRgb = float3(0.0f, 0.0f, 0.0f);
 
-    if (gPreviewMode == 1u || gPreviewMode == 2u)
+    if (gPreviewMode == 1u)
     {
         if (uv.x < 0.5f)
         {

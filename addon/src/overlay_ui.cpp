@@ -222,14 +222,16 @@ void draw_depthxr_overlay(AddonUiState& state) {
     if (ImGui::CollapsingHeader("5. Desktop Monitor Diagnostic Preview (F10)")) {
         static const char* const preview_items[] = {
             "Off (Keep Monitor 2D - Recommended for VR)",
-            "Full Side-by-Side (SBS)",
-            "Half Side-by-Side (SBS)",
+            "Side-by-Side (each eye in half the window width)",
             "Red-Cyan Anaglyph",
             "Linearized Depth Map (+ Green HUD Mask)",
             "Disocclusion Inpaint Mask (Red = Filled)"
         };
-        static_assert(std::size(preview_items) == limits::desktop_preview_mode.max + 1);
-        ImGui::Combo("Desktop Preview", &s.desktop_preview_mode, preview_items, static_cast<int>(std::size(preview_items)));
+        static_assert(std::size(preview_items) == std::size(kDesktopPreviewChoices));
+        int choice = desktop_preview_choice(s.desktop_preview_mode);
+        if (ImGui::Combo("Desktop Preview", &choice, preview_items, static_cast<int>(std::size(preview_items)))) {
+            s.desktop_preview_mode = static_cast<int32_t>(kDesktopPreviewChoices[choice]);
+        }
         ImGui::TextWrapped("Note: Zero-copy Left/Right eye textures are ALWAYS streamed to DepthXRHost even when Desktop Preview is Off.");
     }
 }

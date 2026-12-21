@@ -476,11 +476,11 @@ void handle_hotkeys(effect_runtime* runtime) {
         set_toast(g_state.settings.enabled ? "DepthXR: Stereo 3D Enabled (F9)" : "DepthXR: Stereo 3D Paused (F9)", 3.0f);
     }
     if (runtime->is_key_pressed(VK_F10)) {
-        static const char* kPreviewNames[] = { "Off (2D)", "Full-SBS", "Half-SBS", "Anaglyph", "Depth Map", "Inpaint Mask" };
-        static_assert(std::size(kPreviewNames) == limits::desktop_preview_mode.max + 1);
-        int32_t& mode = g_state.settings.desktop_preview_mode;
-        mode = (mode >= limits::desktop_preview_mode.max) ? limits::desktop_preview_mode.min : mode + 1;
-        set_toast(std::string("DepthXR: Desktop Preview -> ") + kPreviewNames[mode], 2.5f);
+        static const char* kPreviewNames[] = { "Off (2D)", "Side-by-Side", "Anaglyph", "Depth Map", "Inpaint Mask" };
+        static_assert(std::size(kPreviewNames) == std::size(kDesktopPreviewChoices));
+        const size_t next = (desktop_preview_choice(g_state.settings.desktop_preview_mode) + 1) % std::size(kDesktopPreviewChoices);
+        g_state.settings.desktop_preview_mode = static_cast<int32_t>(kDesktopPreviewChoices[next]);
+        set_toast(std::string("DepthXR: Desktop Preview -> ") + kPreviewNames[next], 2.5f);
     }
     if (runtime->is_key_pressed(VK_F11) && g_state.ipc) {
         g_state.ipc.get()->host.recenter_seq.fetch_add(1, std::memory_order_acq_rel);
