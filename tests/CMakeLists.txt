@@ -68,3 +68,37 @@ set_tests_properties(depthxr_host_mock_openxr_smoke PROPERTIES
     PASS_REGULAR_EXPRESSION "Reached target frames"
     SKIP_REGULAR_EXPRESSION "already running"
 )
+
+# 4. End-to-end check that the host shows the eye images an add-on publishes. The test program
+# plays the add-on's part, creates shared D3D11 textures and a shared fence on the
+# high-performance adapter and starts the host itself, hence the gpu label.
+add_executable(depthxr_host_eye_image_test
+    host_eye_image_test.cpp
+)
+
+target_link_libraries(depthxr_host_eye_image_test PRIVATE
+    depthxr_common
+    d3d11
+    dxgi
+)
+
+target_compile_definitions(depthxr_host_eye_image_test PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+)
+
+add_dependencies(depthxr_host_eye_image_test DepthXRHost depthxr_mock_openxr)
+
+add_test(NAME depthxr_host_eye_image
+    COMMAND depthxr_host_eye_image_test
+        "$<TARGET_FILE:DepthXRHost>"
+        "$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json"
+        "${CMAKE_CURRENT_BINARY_DIR}/host_eye_image_dump"
+)
+set_tests_properties(depthxr_host_eye_image PROPERTIES
+    LABELS gpu
+    TIMEOUT 180
+    SKIP_REGULAR_EXPRESSION "Another DepthXR producer is already running;Another DepthXRHost instance is already running"
+)
