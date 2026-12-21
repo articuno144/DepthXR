@@ -835,10 +835,9 @@ bool PicoSpaceProOpenXRBackend::copy_into_swapchain(EyeSwapchain& sc, ID3D11Text
     XrSwapchainImageWaitInfo wi{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
     wi.timeout = XR_INFINITE_DURATION;
     if (XR_FAILED(xrWaitSwapchainImage(sc.handle, &wi))) {
-        // Best-effort release so the image does not stay acquired; there is no recovery if it
-        // fails as well.
-        XrSwapchainImageReleaseInfo ri{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
-        xrReleaseSwapchainImage(sc.handle, &ri);
+        // The image stays acquired and only xrDestroySwapchain gives it back, so both eye
+        // swapchains go and the next frame with eye textures creates them again.
+        destroy_swapchains();
         return false;
     }
 
