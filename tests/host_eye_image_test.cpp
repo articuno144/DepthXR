@@ -7,15 +7,18 @@
 // frame target and the mock's loopback report shows stereo quad layers whose left and right
 // images carry those two colours.
 //
-// With --headset-refused the mock is expected to turn the session down, which the ctest case
-// arranges through DEPTHXR_MOCK_FOREIGN_LUID. The host can then only wait, and the run passes
-// when the host waited until its --timeout-sec and its status text gives the reason.
+// With --headset-refused the mock turns the session down. The host can then only wait, and the
+// run passes when the host waited until its --timeout-sec and its status text gives the reason.
 //
-// In both modes the host's heartbeat must never go stale while the host runs, because the
+// With --headset-left the mock ends the session the way a headset does when the player leaves
+// 3D from inside it. The run passes when the host stays out until this program asks it back,
+// the way the add-on does on F12, and then shows frames again.
+//
+// In every mode the host's heartbeat must never go stale while the host runs, because the
 // add-on takes a silent host for a broken one and tells the player to close it.
 //
 // usage: depthxr_host_eye_image_test <DepthXRHost.exe> <depthxr_mock_openxr.json> <dump dir>
-//                                    [--headset-refused]
+//                                    [--headset-refused | --headset-left]
 
 #include <depthxr/ipc_protocol.hpp>
 #include <depthxr/stereo_params.hpp>
@@ -34,6 +37,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -55,6 +59,14 @@ constexpr uint64_t kDepthFrameTarget = 60;
 constexpr uint32_t kRefusedRunSeconds = 7;
 // DepthXRHost's exit code for --timeout-sec.
 constexpr DWORD kHostExitTimeout = 4;
+// The mock ends the session after the first number of frames, so the host reaches the second
+// one only in a second session.
+constexpr uint64_t kFramesBeforeLeaving = 20000;
+constexpr uint64_t kFramesToReach = 30000;
+// Twice the time after which a host that does not stay out connects again.
+constexpr auto kStayOutTime = std::chrono::seconds(3);
+
+enum class Mode { ShowsImages, HeadsetRefused, HeadsetLeft };
 
 int g_failures = 0;
 
@@ -112,14 +124,19 @@ bool create_shared_eye(ID3D11Device* device, const uint8_t rgba[4],
     return true;
 }
 
-std::wstring build_command_line(const std::string& host_exe, bool headset_refused) {
+std::wstring build_command_line(const std::string& host_exe, Mode mode) {
     std::wstring cmd = L"\"" + utf8_to_wide(host_exe) + L"\"";
     cmd += L" --backend pico_space_pro --floating-window --no-register";
-    if (headset_refused) {
+    switch (mode) {
+    case Mode::ShowsImages:
+        cmd += L" --exit-after-depth-frames " + std::to_wstring(kDepthFrameTarget) + L" --timeout-sec 25";
+        break;
+    case Mode::HeadsetRefused:
         cmd += L" --timeout-sec " + std::to_wstring(kRefusedRunSeconds);
-    } else {
-        cmd += L" --exit-after-depth-frames " + std::to_wstring(kDepthFrameTarget);
-        cmd += L" --timeout-sec 25";
+        break;
+    case Mode::HeadsetLeft:
+        cmd += L" --exit-after-frames " + std::to_wstring(kFramesToReach) + L" --timeout-sec 25";
+        break;
     }
     return cmd;
 }
@@ -167,10 +184,17 @@ void check_loopback_report(const std::filesystem::path& dump_dir) {
 }
 
 int main(int argc, char** argv) {
-    const bool headset_refused = (argc == 5) && std::string(argv[4]) == "--headset-refused";
-    if (argc != 4 && !headset_refused) {
+    Mode mode = Mode::ShowsImages;
+    bool args_ok = (argc == 4);
+    if (argc == 5) {
+        const std::string flag = argv[4];
+        args_ok = (flag == "--headset-refused" || flag == "--headset-left");
+        mode = (flag == "--headset-left") ? Mode::HeadsetLeft : Mode::HeadsetRefused;
+    }
+    if (!args_ok) {
         std::fprintf(stderr,
-            "usage: %s <DepthXRHost.exe> <depthxr_mock_openxr.json> <dump dir> [--headset-refused]\n", argv[0]);
+            "usage: %s <DepthXRHost.exe> <depthxr_mock_openxr.json> <dump dir> [--headset-refused | --headset-left]\n",
+            argv[0]);
         return 2;
     }
     const std::string host_exe = argv[1];
@@ -290,13 +314,21 @@ int main(int argc, char** argv) {
 
     SetEnvironmentVariableA("XR_RUNTIME_JSON", manifest.c_str());
     SetEnvironmentVariableA("DEPTHXR_MOCK_DUMP_DIR", dump_dir.string().c_str());
+    if (mode == Mode::HeadsetRefused) {
+        SetEnvironmentVariableA("DEPTHXR_MOCK_FOREIGN_LUID", "1");
+    } else if (mode == Mode::HeadsetLeft) {
+        SetEnvironmentVariableA("DEPTHXR_MOCK_EXIT_AFTER", std::to_string(kFramesBeforeLeaving).c_str());
+    }
 
-    const auto& h = shm.get()->host;
+    auto& h = shm.get()->host;
     const uint64_t beat_before_start = h.host_heartbeat_ms.load(std::memory_order_acquire);
     bool host_beat_seen = false;
     uint64_t longest_host_silence_ms = 0;
+    std::optional<std::chrono::steady_clock::time_point> left_at;
+    bool asked_back = false;
+    bool came_back_unasked = false;
 
-    std::wstring cmd = build_command_line(host_exe, headset_refused);
+    std::wstring cmd = build_command_line(host_exe, mode);
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
@@ -330,6 +362,20 @@ int main(int argc, char** argv) {
             const uint64_t now = now_ms();
             longest_host_silence_ms = std::max(longest_host_silence_ms, now > beat ? now - beat : 0);
         }
+
+        if (mode == Mode::HeadsetLeft && !asked_back) {
+            const auto now_tp = std::chrono::steady_clock::now();
+            if (!left_at.has_value()) {
+                if (read_cstr(h.status_message).rfind("Left 3D from the headset", 0) == 0) {
+                    left_at = now_tp;
+                }
+            } else if (h.headset_connected.load(std::memory_order_acquire) != 0) {
+                came_back_unasked = true;
+            } else if (now_tp - *left_at >= kStayOutTime) {
+                h.reconnect_seq.fetch_add(1, std::memory_order_acq_rel);
+                asked_back = true;
+            }
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     WaitForSingleObject(child.get(), 5000);
@@ -341,14 +387,23 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(longest_host_silence_ms));
     check(host_beat_seen && longest_host_silence_ms < kHeartbeatTimeoutMs,
         "The host's heartbeat never went stale while the host ran");
-    if (headset_refused) {
+    switch (mode) {
+    case Mode::ShowsImages:
+        check(host_exit == 0, "The host reached its depth frame target and exited cleanly");
+        break;
+    case Mode::HeadsetRefused: {
         const std::string status = read_cstr(h.status_message);
         std::printf("Host status text: %s\n", status.c_str());
         check(host_exit == kHostExitTimeout, "The host waited for the headset until its --timeout-sec");
         check(status.find("requires GPU") != std::string::npos,
             "The host's status text says why the headset shows nothing");
-    } else {
-        check(host_exit == 0, "The host reached its depth frame target and exited cleanly");
+        break;
+    }
+    case Mode::HeadsetLeft:
+        check(left_at.has_value(), "The host released the headset when the player left from inside it");
+        check(!came_back_unasked, "The host stayed out until it was asked back");
+        check(asked_back && host_exit == 0, "The host came back when asked and reached its frame target");
+        break;
     }
 
     a.stereo_active.store(0, std::memory_order_release);
@@ -357,7 +412,7 @@ int main(int argc, char** argv) {
     uint32_t release_self = self;
     a.producer_pid.compare_exchange_strong(release_self, 0, std::memory_order_acq_rel);
 
-    if (!headset_refused) {
+    if (mode == Mode::ShowsImages) {
         check_loopback_report(dump_dir);
     }
 

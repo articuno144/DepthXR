@@ -139,9 +139,9 @@ set_tests_properties(depthxr_host_eye_image_wait_failure PROPERTIES
     SKIP_REGULAR_EXPRESSION "Another DepthXR producer is already running;Another DepthXRHost instance is already running"
 )
 
-# The same producer against a runtime that refuses the game's GPU. The host can only wait and
-# try again, and all the while it has to tell the add-on that it is there and why it shows
-# nothing.
+# The same producer against a runtime that refuses the game's GPU, which the test program asks
+# the mock for. The host can only wait and try again, and all the while it has to tell the
+# add-on that it is there and why it shows nothing.
 add_test(NAME depthxr_host_eye_image_headset_refused
     COMMAND depthxr_host_eye_image_test
         "$<TARGET_FILE:DepthXRHost>"
@@ -152,7 +152,21 @@ add_test(NAME depthxr_host_eye_image_headset_refused
 set_tests_properties(depthxr_host_eye_image_headset_refused PROPERTIES
     LABELS gpu
     TIMEOUT 180
-    ENVIRONMENT "DEPTHXR_MOCK_FOREIGN_LUID=1"
+    SKIP_REGULAR_EXPRESSION "Another DepthXR producer is already running;Another DepthXRHost instance is already running"
+)
+
+# The same producer when the player leaves 3D from inside the headset. The host has to stay out
+# until it is asked back, which the test program does the way the add-on does on F12.
+add_test(NAME depthxr_host_eye_image_headset_left
+    COMMAND depthxr_host_eye_image_test
+        "$<TARGET_FILE:DepthXRHost>"
+        "$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json"
+        "${CMAKE_CURRENT_BINARY_DIR}/host_eye_image_left_dump"
+        --headset-left
+)
+set_tests_properties(depthxr_host_eye_image_headset_left PROPERTIES
+    LABELS gpu
+    TIMEOUT 180
     SKIP_REGULAR_EXPRESSION "Another DepthXR producer is already running;Another DepthXRHost instance is already running"
 )
 
@@ -202,6 +216,7 @@ set_tests_properties(
     depthxr_host_eye_image
     depthxr_host_eye_image_wait_failure
     depthxr_host_eye_image_headset_refused
+    depthxr_host_eye_image_headset_left
     depthxr_host_mock_no_rgba8
     depthxr_host_mock_no_cylinder
     depthxr_host_mock_foreign_luid
