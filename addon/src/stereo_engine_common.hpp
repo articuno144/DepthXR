@@ -13,7 +13,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <string>
 
 namespace depthxr {
@@ -92,7 +91,7 @@ inline HRESULT compile_stereo_pass(
     Microsoft::WRL::ComPtr<ID3DBlob>& out_errors)
 {
     return D3DCompile(
-        kStereoDibrHlslSource, std::strlen(kStereoDibrHlslSource), "stereo_dibr.hlsl",
+        kStereoDibrHlslSource, sizeof(kStereoDibrHlslSource), "stereo_dibr.hlsl",
         nullptr, nullptr, entry, "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &out_blob, &out_errors);
 }
 
