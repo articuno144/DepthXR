@@ -179,14 +179,14 @@ void test_headset_profile_and_extensibility() {
         "Extensible HeadsetBackendRegistry supports registering new VR headsets");
 }
 
-void test_d3d11_and_d3d12_zero_copy_gpu_interop() {
+void test_d3d11_and_d3d12_zero_copy_gpu_interop(D3D_DRIVER_TYPE driver_type) {
     // 1. D3D11 Producer -> D3D11.4 Consumer zero-copy shared texture + shared fence
     ComPtr<ID3D11Device> dev_prod, dev_cons;
     ComPtr<ID3D11DeviceContext> ctx_prod, ctx_cons;
     const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-    HRESULT hr1 = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2, D3D11_SDK_VERSION, &dev_prod, nullptr, &ctx_prod);
-    HRESULT hr2 = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2, D3D11_SDK_VERSION, &dev_cons, nullptr, &ctx_cons);
-    EXPECT_TRUE(SUCCEEDED(hr1) && SUCCEEDED(hr2), "Create separate D3D11 producer & consumer hardware devices");
+    HRESULT hr1 = D3D11CreateDevice(nullptr, driver_type, nullptr, 0, fls, 2, D3D11_SDK_VERSION, &dev_prod, nullptr, &ctx_prod);
+    HRESULT hr2 = D3D11CreateDevice(nullptr, driver_type, nullptr, 0, fls, 2, D3D11_SDK_VERSION, &dev_cons, nullptr, &ctx_cons);
+    EXPECT_TRUE(SUCCEEDED(hr1) && SUCCEEDED(hr2), "Create separate D3D11 producer & consumer devices");
     if (FAILED(hr1) || FAILED(hr2)) return;
 
     ComPtr<ID3D11Device5> prod5, cons5;
@@ -255,8 +255,16 @@ void test_d3d11_and_d3d12_zero_copy_gpu_interop() {
     CloseHandle(h_fence);
 
     // 2. D3D12 Producer -> D3D11.4 Consumer Cross-API Zero-Copy Interop!
+    ComPtr<IDXGIAdapter> adapter12;
+    if (driver_type == D3D_DRIVER_TYPE_WARP) {
+        ComPtr<IDXGIFactory4> factory;
+        const bool have_warp = SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
+                               SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter12)));
+        EXPECT_TRUE(have_warp, "The software rasterizer is there for Direct3D 12");
+        if (!have_warp) return;
+    }
     ComPtr<ID3D12Device> dev12;
-    if (SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev12)))) {
+    if (SUCCEEDED(D3D12CreateDevice(adapter12.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev12)))) {
         D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC rd{};
         rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -1355,13 +1363,24 @@ void test_auto_depth_aligner_and_lens_distortion(depthxr::test::StereoShaderRig&
 
 } // namespace
 
-int main() {
-    std::printf("=== Running DepthXR Core & GPU Interop Test Suite ===\n");
+int main(int argc, char** argv) {
+    // A machine without a GPU, such as a CI runner, still has the software rasterizer.
+    D3D_DRIVER_TYPE driver_type = D3D_DRIVER_TYPE_HARDWARE;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--software-adapter") == 0) {
+            driver_type = D3D_DRIVER_TYPE_WARP;
+        } else {
+            std::fprintf(stderr, "usage: depthxr_tests [--software-adapter]\n");
+            return 2;
+        }
+    }
+    std::printf("=== Running DepthXR Core & GPU Interop Test Suite on the %s ===\n",
+        driver_type == D3D_DRIVER_TYPE_WARP ? "software rasterizer" : "default GPU");
     test_profile_store();
     test_headset_profile_and_extensibility();
-    test_d3d11_and_d3d12_zero_copy_gpu_interop();
+    test_d3d11_and_d3d12_zero_copy_gpu_interop(driver_type);
     test_shader_reads_each_constant_where_the_engine_writes_it();
-    depthxr::test::StereoShaderRig rig;
+    depthxr::test::StereoShaderRig rig(driver_type);
     EXPECT_TRUE(rig.ready(), "The stereo compute shaders compile on a Direct3D 11 device");
     if (rig.ready()) {
         test_hlsl_dibr_stereo_compute_pipeline(rig);

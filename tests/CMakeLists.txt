@@ -22,6 +22,11 @@ target_link_libraries(depthxr_tests PRIVATE
 )
 
 add_test(NAME depthxr_core_and_gpu_tests COMMAND depthxr_tests)
+set_tests_properties(depthxr_core_and_gpu_tests PROPERTIES LABELS gpu)
+
+# The same suite on the software rasterizer, which is all a CI runner has. `ctest -LE gpu`
+# runs the cases that need neither a GPU nor a shell without administrator rights.
+add_test(NAME depthxr_core_tests_software_adapter COMMAND depthxr_tests --software-adapter)
 
 # 2. Genuine Khronos OpenXR 1.0 Loopback Verification Runtime DLL
 add_library(depthxr_mock_openxr SHARED

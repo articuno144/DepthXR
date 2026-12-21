@@ -55,16 +55,10 @@ struct ShaderFrame {
 // buffer, the bindings and the dispatch sizes of the D3D11 engine.
 class StereoShaderRig {
 public:
-    StereoShaderRig() {
+    explicit StereoShaderRig(D3D_DRIVER_TYPE driver_type) {
         const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-        // A machine without a GPU, such as a CI runner, still has the software rasterizer.
-        for (const D3D_DRIVER_TYPE type : { D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP }) {
-            if (SUCCEEDED(D3D11CreateDevice(nullptr, type, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
-                                            &device_, nullptr, &context_))) {
-                break;
-            }
-        }
-        if (!device_) {
+        if (FAILED(D3D11CreateDevice(nullptr, driver_type, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
+                                     &device_, nullptr, &context_))) {
             std::fprintf(stderr, "  No Direct3D 11 device for the shader tests.\n");
             return;
         }
