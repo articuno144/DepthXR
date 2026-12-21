@@ -25,6 +25,7 @@ constexpr int kExitProbeNotReady = 1;
 constexpr int kExitUsage = 2;
 constexpr int kExitIpcFailed = 3;
 constexpr int kExitTimeout = 4;
+constexpr int kExitWrongRuntime = 5;
 
 std::atomic<bool> g_running{ true };
 std::atomic<bool> g_shutdown_done{ false };
@@ -203,6 +204,7 @@ void print_usage() {
         "  --eager-session          Acquire OpenXR immediately on startup instead of on-demand when a game starts\n"
         "  --no-pose-feedback       Disable head micro-parallax pose feedback to the game add-on\n"
         "  --no-register            Do not record this exe in HKCU\\Software\\DepthXR\\HostPath (for tests)\n"
+        "  --expect-runtime <text>  Start only if the OpenXR runtime manifest in use has <text> in its path (for tests)\n"
         "  --dump-dir <dir>         Optional directory for diagnostic frame dumps\n"
         "  --exit-after-frames <N>        Submit N frames to the runtime and exit cleanly (needs --eager-session without a game)\n"
         "  --exit-after-depth-frames <N>  Submit N game frames with an active 3D depth buffer and exit cleanly\n"
@@ -210,7 +212,8 @@ void print_usage() {
         "  --help                   Show this help message\n"
         "\n"
         "Exit codes: 0 success, 1 --probe found no runtime, 2 bad command line,\n"
-        "            3 shared memory IPC unavailable, 4 --timeout-sec elapsed.\n"
+        "            3 shared memory IPC unavailable, 4 --timeout-sec elapsed,\n"
+        "            5 --expect-runtime names another runtime.\n"
     );
 }
 
@@ -236,6 +239,7 @@ int main(int argc, char** argv) {
     bool start_minimized = false;
     bool eager_session = false;
     bool no_register = false;
+    std::string expected_runtime;
     depthxr::BackendInitConfig init_cfg;
     std::string profile_json_path;
     uint64_t exit_after_frames = 0;
@@ -331,6 +335,9 @@ int main(int argc, char** argv) {
             init_cfg.enable_pose_feedback = false;
         } else if (arg == "--no-register") {
             no_register = true;
+        } else if (arg == "--expect-runtime") {
+            if (!take_value()) return kExitUsage;
+            expected_runtime = value;
         } else if (arg == "--dump-dir") {
             if (!take_value()) return kExitUsage;
             init_cfg.dump_dir = value;
@@ -345,6 +352,20 @@ int main(int argc, char** argv) {
         } else {
             report_bad_argument(arg, "Unknown option");
             return kExitUsage;
+        }
+    }
+
+    // A test must never reach a real headset, whatever became of its environment.
+    if (!expected_runtime.empty()) {
+        const std::string active = depthxr::read_active_openxr_runtime_json();
+        if (active.find(expected_runtime) == std::string::npos) {
+            const bool env_ignored = depthxr::host_process_is_elevated() &&
+                GetEnvironmentVariableA("XR_RUNTIME_JSON", nullptr, 0) > 0;
+            std::fprintf(stderr, "[DepthXRHost] --expect-runtime %s: the OpenXR runtime in use is %s%s. Not starting.\n",
+                expected_runtime.c_str(),
+                active.empty() ? "none" : active.c_str(),
+                env_ignored ? ", because an elevated process ignores XR_RUNTIME_JSON" : "");
+            return kExitWrongRuntime;
         }
     }
 

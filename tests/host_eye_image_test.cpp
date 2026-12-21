@@ -126,7 +126,7 @@ bool create_shared_eye(ID3D11Device* device, const uint8_t rgba[4],
 
 std::wstring build_command_line(const std::string& host_exe, Mode mode) {
     std::wstring cmd = L"\"" + utf8_to_wide(host_exe) + L"\"";
-    cmd += L" --backend pico_space_pro --floating-window --no-register";
+    cmd += L" --backend pico_space_pro --floating-window --no-register --expect-runtime depthxr_mock_openxr";
     switch (mode) {
     case Mode::ShowsImages:
         cmd += L" --exit-after-depth-frames " + std::to_wstring(kDepthFrameTarget) + L" --timeout-sec 25";

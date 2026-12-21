@@ -51,13 +51,31 @@ file(GENERATE
     CONTENT "{\n  \"file_format_version\": \"1.0.0\",\n  \"runtime\": {\n    \"name\": \"DepthXR PICO Space Pro OpenXR Loopback\",\n    \"library_path\": \"$<TARGET_FILE:depthxr_mock_openxr>\"\n  }\n}\n"
 )
 
-# 3. DepthXRHost smoke test through the genuine Khronos loader and the mock runtime.
-# Needs no game and writes no registry value. It creates a D3D11 device on the default
-# adapter, hence the gpu label. It skips when another host already owns the headset.
+# 3. DepthXRHost through the genuine Khronos loader and the mock runtime. Every case below
+# passes --expect-runtime, so the host starts on the mock or not at all. The loader ignores
+# XR_RUNTIME_JSON in an elevated process, and there the cases skip.
+
+# The host must refuse a runtime other than the one a test names. Needs no GPU.
+add_test(NAME depthxr_host_refuses_other_runtime
+    COMMAND "$<TARGET_FILE:DepthXRHost>"
+        --eager-session
+        --no-register
+        --expect-runtime some_other_runtime
+        --timeout-sec 5
+)
+set_tests_properties(depthxr_host_refuses_other_runtime PROPERTIES
+    TIMEOUT 60
+    ENVIRONMENT "XR_RUNTIME_JSON=$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json"
+    PASS_REGULAR_EXPRESSION "Not starting"
+)
+
+# The smoke test needs no game and writes no registry value. It creates a D3D11 device on the
+# default adapter, hence the gpu label. It skips when another host already owns the headset.
 add_test(NAME depthxr_host_mock_openxr_smoke
     COMMAND "$<TARGET_FILE:DepthXRHost>"
         --eager-session
         --no-register
+        --expect-runtime depthxr_mock_openxr
         --exit-after-frames 200
         --timeout-sec 30
 )
@@ -66,7 +84,7 @@ set_tests_properties(depthxr_host_mock_openxr_smoke PROPERTIES
     TIMEOUT 90
     ENVIRONMENT "XR_RUNTIME_JSON=$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json"
     PASS_REGULAR_EXPRESSION "Reached target frames"
-    SKIP_REGULAR_EXPRESSION "Another DepthXRHost instance is already running"
+    SKIP_REGULAR_EXPRESSION "Another DepthXRHost instance is already running;an elevated process ignores XR_RUNTIME_JSON"
 )
 
 # The same run in the one configuration the add-on ever launches.
@@ -77,6 +95,7 @@ add_test(NAME depthxr_host_mock_openxr_addon_options
         --minimized
         --eager-session
         --no-register
+        --expect-runtime depthxr_mock_openxr
         --exit-after-frames 200
         --timeout-sec 30
 )
@@ -85,7 +104,7 @@ set_tests_properties(depthxr_host_mock_openxr_addon_options PROPERTIES
     TIMEOUT 90
     ENVIRONMENT "XR_RUNTIME_JSON=$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json"
     PASS_REGULAR_EXPRESSION "Reached target frames"
-    SKIP_REGULAR_EXPRESSION "Another DepthXRHost instance is already running"
+    SKIP_REGULAR_EXPRESSION "Another DepthXRHost instance is already running;an elevated process ignores XR_RUNTIME_JSON"
 )
 
 # 4. End-to-end check that the host shows the eye images an add-on publishes. The test program
@@ -119,7 +138,7 @@ add_test(NAME depthxr_host_eye_image
 set_tests_properties(depthxr_host_eye_image PROPERTIES
     LABELS gpu
     TIMEOUT 180
-    SKIP_REGULAR_EXPRESSION "Another DepthXR producer is already running;Another DepthXRHost instance is already running"
+    SKIP_REGULAR_EXPRESSION "Another DepthXR producer is already running;Another DepthXRHost instance is already running;an elevated process ignores XR_RUNTIME_JSON"
 )
 
 # The same run with the Nth swapchain image wait failed, which leaves that image acquired. The
@@ -136,7 +155,7 @@ set_tests_properties(depthxr_host_eye_image_wait_failure PROPERTIES
     TIMEOUT 180
     ENVIRONMENT "DEPTHXR_MOCK_FAIL_WAIT_AFTER=5"
     FAIL_REGULAR_EXPRESSION "called twice without a release;swapchain does not exist;submit_stereo_frame failed"
-    SKIP_REGULAR_EXPRESSION "Another DepthXR producer is already running;Another DepthXRHost instance is already running"
+    SKIP_REGULAR_EXPRESSION "Another DepthXR producer is already running;Another DepthXRHost instance is already running;an elevated process ignores XR_RUNTIME_JSON"
 )
 
 # The same producer against a runtime that refuses the game's GPU, which the test program asks
@@ -152,7 +171,7 @@ add_test(NAME depthxr_host_eye_image_headset_refused
 set_tests_properties(depthxr_host_eye_image_headset_refused PROPERTIES
     LABELS gpu
     TIMEOUT 180
-    SKIP_REGULAR_EXPRESSION "Another DepthXR producer is already running;Another DepthXRHost instance is already running"
+    SKIP_REGULAR_EXPRESSION "Another DepthXR producer is already running;Another DepthXRHost instance is already running;an elevated process ignores XR_RUNTIME_JSON"
 )
 
 # The same producer when the player leaves 3D from inside the headset. The host has to stay out
@@ -167,7 +186,7 @@ add_test(NAME depthxr_host_eye_image_headset_left
 set_tests_properties(depthxr_host_eye_image_headset_left PROPERTIES
     LABELS gpu
     TIMEOUT 180
-    SKIP_REGULAR_EXPRESSION "Another DepthXR producer is already running;Another DepthXRHost instance is already running"
+    SKIP_REGULAR_EXPRESSION "Another DepthXR producer is already running;Another DepthXRHost instance is already running;an elevated process ignores XR_RUNTIME_JSON"
 )
 
 # 5. One case per scripted mock failure, each looking for the line the host prints for it. The
@@ -178,6 +197,7 @@ function(depthxr_add_mock_failure_test name mock_switch expected_line)
             --backend pico_space_pro
             --eager-session
             --no-register
+            --expect-runtime depthxr_mock_openxr
             --timeout-sec 8
     )
     set_tests_properties(${name} PROPERTIES
@@ -185,7 +205,7 @@ function(depthxr_add_mock_failure_test name mock_switch expected_line)
         TIMEOUT 60
         ENVIRONMENT "XR_RUNTIME_JSON=$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json;${mock_switch}"
         PASS_REGULAR_EXPRESSION "${expected_line}"
-        SKIP_REGULAR_EXPRESSION "Another DepthXRHost instance is already running"
+        SKIP_REGULAR_EXPRESSION "Another DepthXRHost instance is already running;an elevated process ignores XR_RUNTIME_JSON"
     )
 endfunction()
 
