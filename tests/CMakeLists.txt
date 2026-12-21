@@ -121,3 +121,68 @@ set_tests_properties(depthxr_host_eye_image PROPERTIES
     TIMEOUT 180
     SKIP_REGULAR_EXPRESSION "Another DepthXR producer is already running;Another DepthXRHost instance is already running"
 )
+
+# The same run with the Nth swapchain image wait failed, which leaves that image acquired. The
+# host has to give the swapchains back and build new ones, so the mock must see no call out of
+# order for the rest of the run.
+add_test(NAME depthxr_host_eye_image_wait_failure
+    COMMAND depthxr_host_eye_image_test
+        "$<TARGET_FILE:DepthXRHost>"
+        "$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json"
+        "${CMAKE_CURRENT_BINARY_DIR}/host_eye_image_wait_dump"
+)
+set_tests_properties(depthxr_host_eye_image_wait_failure PROPERTIES
+    LABELS gpu
+    TIMEOUT 180
+    ENVIRONMENT "DEPTHXR_MOCK_FAIL_WAIT_AFTER=5"
+    FAIL_REGULAR_EXPRESSION "called twice without a release"
+    SKIP_REGULAR_EXPRESSION "Another DepthXR producer is already running;Another DepthXRHost instance is already running"
+)
+
+# 5. One case per scripted mock failure, each looking for the line the host prints for it. The
+# host retries a failure it cannot recover from, so every case ends at its own --timeout-sec.
+function(depthxr_add_mock_failure_test name mock_switch expected_line)
+    add_test(NAME ${name}
+        COMMAND "$<TARGET_FILE:DepthXRHost>"
+            --backend pico_space_pro
+            --eager-session
+            --no-register
+            --timeout-sec 8
+    )
+    set_tests_properties(${name} PROPERTIES
+        LABELS gpu
+        TIMEOUT 60
+        ENVIRONMENT "XR_RUNTIME_JSON=$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json;${mock_switch}"
+        PASS_REGULAR_EXPRESSION "${expected_line}"
+        SKIP_REGULAR_EXPRESSION "Another DepthXRHost instance is already running"
+    )
+endfunction()
+
+depthxr_add_mock_failure_test(depthxr_host_mock_no_rgba8
+    "DEPTHXR_MOCK_NO_RGBA8=1" "offers no R8G8B8A8 swapchain format")
+depthxr_add_mock_failure_test(depthxr_host_mock_no_cylinder
+    "DEPTHXR_MOCK_NO_CYLINDER=1" "runtime has no cylinder layer")
+depthxr_add_mock_failure_test(depthxr_host_mock_foreign_luid
+    "DEPTHXR_MOCK_FOREIGN_LUID=1" "Headset runtime requires GPU")
+depthxr_add_mock_failure_test(depthxr_host_mock_session_loss
+    "DEPTHXR_MOCK_LOSE_SESSION_AFTER=20" "OpenXR session loss pending")
+depthxr_add_mock_failure_test(depthxr_host_mock_instance_loss
+    "DEPTHXR_MOCK_LOSE_INSTANCE_AFTER=20" "OpenXR instance loss pending")
+depthxr_add_mock_failure_test(depthxr_host_mock_runtime_exit
+    "DEPTHXR_MOCK_EXIT_AFTER=20" "runtime ended the session")
+
+# Every case above starts a host, and only one host at a time may hold the single-instance
+# mutex, so a parallel ctest has to run them one after another.
+set_tests_properties(
+    depthxr_host_mock_openxr_smoke
+    depthxr_host_mock_openxr_addon_options
+    depthxr_host_eye_image
+    depthxr_host_eye_image_wait_failure
+    depthxr_host_mock_no_rgba8
+    depthxr_host_mock_no_cylinder
+    depthxr_host_mock_foreign_luid
+    depthxr_host_mock_session_loss
+    depthxr_host_mock_instance_loss
+    depthxr_host_mock_runtime_exit
+    PROPERTIES RESOURCE_LOCK depthxr_host
+)
