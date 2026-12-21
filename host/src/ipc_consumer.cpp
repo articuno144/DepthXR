@@ -233,6 +233,10 @@ bool IpcConsumer::poll_frame(
     auto& a = shm_.get()->addon;
     auto& h = shm_.get()->host;
 
+    // The add-on takes a host for broken once this goes stale, so it is kept fresh on every
+    // pass of the host's loop, whatever the host is waiting for.
+    h.host_heartbeat_ms.store(now_ms(), std::memory_order_release);
+
     const uint32_t cur_rec = h.recenter_seq.load(std::memory_order_acquire);
     if (cur_rec != last_recenter_seq_) {
         last_recenter_seq_ = cur_rec;

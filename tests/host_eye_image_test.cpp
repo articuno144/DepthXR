@@ -7,7 +7,15 @@
 // frame target and the mock's loopback report shows stereo quad layers whose left and right
 // images carry those two colours.
 //
-// usage: depthxr_host_eye_image_test <DepthXRHost.exe> <depthxr_mock_openxr.json> [dump dir]
+// With --headset-refused the mock is expected to turn the session down, which the ctest case
+// arranges through DEPTHXR_MOCK_FOREIGN_LUID. The host can then only wait, and the run passes
+// when the host waited until its --timeout-sec and its status text gives the reason.
+//
+// In both modes the host's heartbeat must never go stale while the host runs, because the
+// add-on takes a silent host for a broken one and tells the player to close it.
+//
+// usage: depthxr_host_eye_image_test <DepthXRHost.exe> <depthxr_mock_openxr.json> <dump dir>
+//                                    [--headset-refused]
 
 #include <depthxr/ipc_protocol.hpp>
 #include <depthxr/stereo_params.hpp>
@@ -19,6 +27,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -42,6 +51,10 @@ constexpr double kLeftLuma = 0.299 * 255.0;
 constexpr double kRightLuma = 0.587 * 255.0;
 constexpr double kLumaTolerance = 2.0;
 constexpr uint64_t kDepthFrameTarget = 60;
+// Covers the host's wait before its second reconnect, which is longer than kHeartbeatTimeoutMs.
+constexpr uint32_t kRefusedRunSeconds = 7;
+// DepthXRHost's exit code for --timeout-sec.
+constexpr DWORD kHostExitTimeout = 4;
 
 int g_failures = 0;
 
@@ -99,25 +112,70 @@ bool create_shared_eye(ID3D11Device* device, const uint8_t rgba[4],
     return true;
 }
 
-std::wstring build_command_line(const std::string& host_exe) {
+std::wstring build_command_line(const std::string& host_exe, bool headset_refused) {
     std::wstring cmd = L"\"" + utf8_to_wide(host_exe) + L"\"";
     cmd += L" --backend pico_space_pro --floating-window --no-register";
-    cmd += L" --exit-after-depth-frames " + std::to_wstring(kDepthFrameTarget);
-    cmd += L" --timeout-sec 25";
+    if (headset_refused) {
+        cmd += L" --timeout-sec " + std::to_wstring(kRefusedRunSeconds);
+    } else {
+        cmd += L" --exit-after-depth-frames " + std::to_wstring(kDepthFrameTarget);
+        cmd += L" --timeout-sec 25";
+    }
     return cmd;
+}
+
+void check_loopback_report(const std::filesystem::path& dump_dir) {
+    const auto report_path = dump_dir / "openxr_loopback_report.json";
+    std::ifstream report_file(report_path);
+    if (!report_file.is_open()) {
+        std::fprintf(stderr, "[FAIL] The mock wrote no loopback report at %s\n", report_path.string().c_str());
+        g_failures += 1;
+        return;
+    }
+    nlohmann::json report;
+    report_file >> report;
+
+    const auto captured = report.value("captured", nlohmann::json::array());
+    check(!captured.empty(), "The mock runtime captured at least one submitted stereo frame");
+    check(report.value("stereo_quad_frames", 0ull) > 0ull,
+        "The host submitted stereo quad layers, one per eye");
+
+    bool geometry_ok = !captured.empty();
+    bool colours_ok = !captured.empty();
+    for (const auto& entry : captured) {
+        geometry_ok = geometry_ok &&
+            entry.value("layer_type", std::string()) == "XrCompositionLayerQuad" &&
+            entry.value("width", 0u) == kEyeWidth &&
+            entry.value("height", 0u) == kEyeHeight;
+        colours_ok = colours_ok &&
+            std::fabs(entry.value("mean_luma_left", 0.0) - kLeftLuma) < kLumaTolerance &&
+            std::fabs(entry.value("mean_luma_right", 0.0) - kRightLuma) < kLumaTolerance;
+    }
+    check(geometry_ok, "Every captured layer is a quad of the published eye size");
+    check(colours_ok, "Every captured layer carries the published left and right eye image");
+
+    if (!captured.empty()) {
+        const auto& first = captured.front();
+        std::printf("First capture: %s %ux%u luma left %.1f (want %.1f) right %.1f (want %.1f)\n",
+            first.value("layer_type", std::string()).c_str(),
+            first.value("width", 0u), first.value("height", 0u),
+            first.value("mean_luma_left", 0.0), kLeftLuma,
+            first.value("mean_luma_right", 0.0), kRightLuma);
+    }
 }
 
 }
 
 int main(int argc, char** argv) {
-    if (argc < 3) {
-        std::fprintf(stderr, "usage: %s <DepthXRHost.exe> <depthxr_mock_openxr.json> [dump dir]\n", argv[0]);
+    const bool headset_refused = (argc == 5) && std::string(argv[4]) == "--headset-refused";
+    if (argc != 4 && !headset_refused) {
+        std::fprintf(stderr,
+            "usage: %s <DepthXRHost.exe> <depthxr_mock_openxr.json> <dump dir> [--headset-refused]\n", argv[0]);
         return 2;
     }
     const std::string host_exe = argv[1];
     const std::string manifest = argv[2];
-    const std::filesystem::path dump_dir =
-        (argc > 3) ? std::filesystem::path(argv[3]) : std::filesystem::path("host_eye_image_dump");
+    const std::filesystem::path dump_dir = argv[3];
 
     std::error_code ec;
     std::filesystem::remove_all(dump_dir, ec);
@@ -224,7 +282,12 @@ int main(int argc, char** argv) {
     SetEnvironmentVariableA("XR_RUNTIME_JSON", manifest.c_str());
     SetEnvironmentVariableA("DEPTHXR_MOCK_DUMP_DIR", dump_dir.string().c_str());
 
-    std::wstring cmd = build_command_line(host_exe);
+    const auto& h = shm.get()->host;
+    const uint64_t beat_before_start = h.host_heartbeat_ms.load(std::memory_order_acquire);
+    bool host_beat_seen = false;
+    uint64_t longest_host_silence_ms = 0;
+
+    std::wstring cmd = build_command_line(host_exe, headset_refused);
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
@@ -251,15 +314,33 @@ int main(int argc, char** argv) {
         context->Flush();
         a.producer_heartbeat_ms.store(now_ms(), std::memory_order_relaxed);
         a.latest_frame_index.store(frame, std::memory_order_release);
+
+        const uint64_t beat = h.host_heartbeat_ms.load(std::memory_order_acquire);
+        if (beat != 0 && beat != beat_before_start) {
+            host_beat_seen = true;
+            const uint64_t now = now_ms();
+            longest_host_silence_ms = std::max(longest_host_silence_ms, now > beat ? now - beat : 0);
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     WaitForSingleObject(child.get(), 5000);
 
     DWORD host_exit = 0xFFFFFFFF;
     GetExitCodeProcess(child.get(), &host_exit);
-    std::printf("Host exit code %lu after publishing %llu frames\n",
-        host_exit, static_cast<unsigned long long>(frame));
-    check(host_exit == 0, "The host reached its depth frame target and exited cleanly");
+    std::printf("Host exit code %lu after publishing %llu frames, longest heartbeat silence %llu ms\n",
+        host_exit, static_cast<unsigned long long>(frame),
+        static_cast<unsigned long long>(longest_host_silence_ms));
+    check(host_beat_seen && longest_host_silence_ms < kHeartbeatTimeoutMs,
+        "The host's heartbeat never went stale while the host ran");
+    if (headset_refused) {
+        const std::string status = read_cstr(h.status_message);
+        std::printf("Host status text: %s\n", status.c_str());
+        check(host_exit == kHostExitTimeout, "The host waited for the headset until its --timeout-sec");
+        check(status.find("requires GPU") != std::string::npos,
+            "The host's status text says why the headset shows nothing");
+    } else {
+        check(host_exit == 0, "The host reached its depth frame target and exited cleanly");
+    }
 
     a.stereo_active.store(0, std::memory_order_release);
     a.generation.store(0, std::memory_order_release);
@@ -267,41 +348,8 @@ int main(int argc, char** argv) {
     uint32_t release_self = self;
     a.producer_pid.compare_exchange_strong(release_self, 0, std::memory_order_acq_rel);
 
-    const auto report_path = dump_dir / "openxr_loopback_report.json";
-    std::ifstream report_file(report_path);
-    if (!report_file.is_open()) {
-        std::fprintf(stderr, "[FAIL] The mock wrote no loopback report at %s\n", report_path.string().c_str());
-        return 1;
-    }
-    nlohmann::json report;
-    report_file >> report;
-
-    const auto captured = report.value("captured", nlohmann::json::array());
-    check(!captured.empty(), "The mock runtime captured at least one submitted stereo frame");
-    check(report.value("stereo_quad_frames", 0ull) > 0ull,
-        "The host submitted stereo quad layers, one per eye");
-
-    bool geometry_ok = !captured.empty();
-    bool colours_ok = !captured.empty();
-    for (const auto& entry : captured) {
-        geometry_ok = geometry_ok &&
-            entry.value("layer_type", std::string()) == "XrCompositionLayerQuad" &&
-            entry.value("width", 0u) == kEyeWidth &&
-            entry.value("height", 0u) == kEyeHeight;
-        colours_ok = colours_ok &&
-            std::fabs(entry.value("mean_luma_left", 0.0) - kLeftLuma) < kLumaTolerance &&
-            std::fabs(entry.value("mean_luma_right", 0.0) - kRightLuma) < kLumaTolerance;
-    }
-    check(geometry_ok, "Every captured layer is a quad of the published eye size");
-    check(colours_ok, "Every captured layer carries the published left and right eye image");
-
-    if (!captured.empty()) {
-        const auto& first = captured.front();
-        std::printf("First capture: %s %ux%u luma left %.1f (want %.1f) right %.1f (want %.1f)\n",
-            first.value("layer_type", std::string()).c_str(),
-            first.value("width", 0u), first.value("height", 0u),
-            first.value("mean_luma_left", 0.0), kLeftLuma,
-            first.value("mean_luma_right", 0.0), kRightLuma);
+    if (!headset_refused) {
+        check_loopback_report(dump_dir);
     }
 
     if (g_failures == 0) {
