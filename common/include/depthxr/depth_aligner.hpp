@@ -208,6 +208,18 @@ public:
             return report;
         }
 
+        // The search below takes time in proportion to the samples, and it runs on the game's
+        // render thread. Samples picked at even steps are enough to find the warp.
+        constexpr size_t kMaxSearchSamples = 2048;
+        const size_t edge_pixel_count = samples.size();
+        if (edge_pixel_count > kMaxSearchSamples) {
+            for (size_t i = 0; i < kMaxSearchSamples; ++i) {
+                samples[i] = samples[i * edge_pixel_count / kMaxSearchSamples];
+            }
+            samples.resize(kMaxSearchSamples);
+        }
+        const float edge_pixels_per_sample = static_cast<float>(edge_pixel_count) / static_cast<float>(samples.size());
+
         const float max_fx = wf - 1.001f;
         const float max_fy = hf - 1.001f;
         const float* vxD_ptr = vxD.data();
@@ -288,7 +300,8 @@ public:
             if (std::min(total_x, total_y) < kMinDirectionShare * (total_x + total_y)) {
                 return false;
             }
-            return explained_x >= kMinExplainedShare * total_x && explained_y >= kMinExplainedShare * total_y;
+            return explained_x * edge_pixels_per_sample >= kMinExplainedShare * total_x &&
+                   explained_y * edge_pixels_per_sample >= kMinExplainedShare * total_y;
         };
 
         auto preserves_viewport_framing = [](float s, float k1) noexcept -> bool {
@@ -432,7 +445,7 @@ public:
                 update_aligned_sentinel(best, ratio, report);
                 break;
             case DepthAlignState::LockedCorrected:
-                update_tracking_corrected(best, score_id, score_curr, ratio, gain_over_curr, samples.size(), report);
+                update_tracking_corrected(best, score_id, score_curr, ratio, gain_over_curr, edge_pixel_count, report);
                 break;
         }
 

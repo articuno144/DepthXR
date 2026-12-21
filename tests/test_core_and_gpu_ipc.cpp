@@ -13,6 +13,7 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1023,6 +1024,34 @@ void test_depth_aligner_ignores_pictures_unrelated_to_the_depth() {
     }
 }
 
+void test_depth_aligner_takes_no_longer_for_a_detailed_picture() {
+    constexpr uint32_t W = depthxr::DepthAligner::kGridWidth;
+    constexpr uint32_t H = depthxr::DepthAligner::kGridHeight;
+    const float aspect = static_cast<float>(W) / static_cast<float>(H);
+
+    const auto depth = random_rectangles(5u, 10, 8, 90);
+    const auto plain = random_rectangles(6u, 5, 20, 90);
+    const auto detailed = random_rectangles(7u, 300, 2, 9);
+
+    // The fastest of several runs, so that a busy machine does not decide the result.
+    auto fastest_ms = [&](const std::vector<float>& luma) {
+        double fastest = 1e9;
+        for (int run = 0; run < 7; ++run) {
+            depthxr::DepthAligner aligner;
+            const auto start = std::chrono::steady_clock::now();
+            aligner.analyze_float_planes(luma.data(), depth.data(), W, H, aspect);
+            const std::chrono::duration<double, std::milli> taken = std::chrono::steady_clock::now() - start;
+            fastest = std::min(fastest, taken.count());
+        }
+        return fastest;
+    };
+    const double plain_ms = fastest_ms(plain);
+    const double detailed_ms = fastest_ms(detailed);
+    std::printf("  DepthAligner [run time]: plain picture %.2f ms, detailed picture %.2f ms\n", plain_ms, detailed_ms);
+    EXPECT_TRUE(detailed_ms <= plain_ms * 2.0,
+        "Auto DepthAligner takes about as long for a detailed picture as for a plain one");
+}
+
 void test_auto_depth_aligner_and_lens_distortion(depthxr::test::StereoShaderRig& rig) {
     constexpr uint32_t W = depthxr::DepthAligner::kGridWidth;
     constexpr uint32_t H = depthxr::DepthAligner::kGridHeight;
@@ -1248,6 +1277,7 @@ int main() {
     }
     test_auto_depth_aligner_and_lens_distortion(rig);
     test_depth_aligner_ignores_pictures_unrelated_to_the_depth();
+    test_depth_aligner_takes_no_longer_for_a_detailed_picture();
 
     if (g_failures == 0) {
         std::printf("=== ALL TESTS PASSED! ===\n");
