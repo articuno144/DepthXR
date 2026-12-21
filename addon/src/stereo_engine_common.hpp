@@ -184,7 +184,7 @@ inline DepthAlignmentParams resolve_depth_alignment(
 
 inline int32_t effective_edge_dilation_px(int32_t base_px, const DepthAlignmentParams& align) noexcept {
     const bool lens_warped = (std::fabs(align.lens_k1) > 0.005f || std::fabs(align.scale_x - 1.0f) > 0.015f);
-    return std::clamp(base_px + (lens_warped ? 1 : 0), 0, 4);
+    return limits::edge_dilation_px.clamp(base_px + (lens_warped ? 1 : 0));
 }
 
 inline void populate_stereo_gpu_cb(

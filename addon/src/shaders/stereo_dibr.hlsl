@@ -79,17 +79,29 @@ float EncodeNormalizedDisparity(float linDepth01)
     return saturate((1.0f / (d + kDisparityDepthOffset) - invFar) / (invNear - invFar));
 }
 
+// CS_StereoSynthesize looks for the source of a pixel at most this many pixels to either side.
+static const int kMaxSearchRadius = 480;
+// What the search keeps free on top of the widest shift. The head shift stays below 1.5 pixels and
+// a segment ends one pixel after it starts.
+static const int kSearchMarginPx = 4;
+
+// The widest shift of an eye, in pixels. The settings arrive inside their ranges (see `limits` in
+// stereo_params.hpp), so the only bound added here is the reach of the search.
+float MaxDisparityPx(float widthF)
+{
+    return min(gMaxDisparityPct * 0.01f * widthF, float(kMaxSearchRadius - kSearchMarginPx));
+}
+
 float ComputeDisparityPx(float linDepth01, float widthF)
 {
-    float d    = clamp(linDepth01, 0.001f, 1.0f);
-    float conv = clamp(gConvergence, 0.05f, 0.95f);
+    float d = clamp(linDepth01, 0.001f, 1.0f);
 
     float invD = 1.0f / (d + kDisparityDepthOffset);
-    float invC = 1.0f / (conv + kDisparityDepthOffset);
-    float rawParallax = (invC - invD) * 0.0055f * gSeparation;
+    float invC = 1.0f / (gConvergence + kDisparityDepthOffset);
+    float parallaxPx = (invC - invD) * 0.0055f * gSeparation * widthF;
 
-    float maxPct = clamp(gMaxDisparityPct, 0.2f, 8.0f) * 0.01f;
-    return clamp(rawParallax, -maxPct * 0.60f, maxPct) * widthF;
+    float maxPx = MaxDisparityPx(widthF);
+    return clamp(parallaxPx, -maxPx * 0.60f, maxPx);
 }
 
 float3 SoftTonemapSDR(float3 c)
@@ -203,7 +215,7 @@ void CS_PrepareDepth(uint3 dtid : SV_DispatchThreadID)
 
     float minLinDepth = linCenter;
     float maxLinDepth = linCenter;
-    int radius = clamp(gEdgeDilationPx, 0, 4);
+    int radius = gEdgeDilationPx;
     int r2Plus = radius * radius + 1;
 
     [loop]
@@ -314,7 +326,8 @@ Texture2D<float4>   gPrepDepthTex   : register(t1);
 RWTexture2D<float4> gRawLeftOut     : register(u0);
 RWTexture2D<float4> gRawRightOut    : register(u1);
 
-groupshared float4 sPrepTile[256];
+// One thread group of 64 pixels and the reach of the search on both sides.
+groupshared float4 sPrepTile[64 + 2 * kMaxSearchRadius];
 
 void UpdateEyeHit(
     float targetX,
@@ -407,8 +420,7 @@ void CS_StereoSynthesize(
     float invW    = 1.0f / max(widthF, 1.0f);
     float invH    = 1.0f / max(heightF, 1.0f);
 
-    float maxShiftPx = clamp(gMaxDisparityPct, 0.2f, 6.0f) * 0.01f * widthF;
-    int searchRadius = clamp(int(ceil(maxShiftPx)) + 4, 6, 96);
+    int searchRadius = int(ceil(MaxDisparityPx(widthF))) + kSearchMarginPx;
 
     int groupBaseX  = int(gid.x) * 64;
     int tileOriginX = groupBaseX - searchRadius;
@@ -445,7 +457,7 @@ void CS_StereoSynthesize(
     float headShiftY = clamp(gHeadOffsetY, -0.10f, 0.10f) * gMicroParallaxStrength * 40.0f;
 
     int xMin = max(0, outCoord.x - searchRadius);
-    int xMax = min(outW - 2, outCoord.x + searchRadius);
+    int xMax = min(outW - 2, outCoord.x + searchRadius - 1);
 
     float targetX = float(outCoord.x);
 

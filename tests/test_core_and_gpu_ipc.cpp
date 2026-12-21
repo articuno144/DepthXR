@@ -628,6 +628,44 @@ void test_shader_depth_and_disparity(StereoShaderRig& rig) {
         "Shader holds the disparity to the max disparity setting");
 }
 
+// Row `y` of an eye image: the mean x of the pixels whose red channel is above 128, or -1.
+double bright_centroid_x(const std::vector<uint32_t>& img, uint32_t width, uint32_t y) {
+    double sum = 0.0, count = 0.0;
+    for (uint32_t x = 0; x < width; ++x) {
+        if (red_of(img[y * width + x]) > 128) {
+            sum += x;
+            count += 1.0;
+        }
+    }
+    return count > 0.0 ? sum / count : -1.0;
+}
+
+void test_shader_wide_disparity_reaches_the_far_field(StereoShaderRig& rig) {
+    // A 4096 pixel wide eye at 4 % maximum disparity moves the far field by 126 pixels.
+    constexpr uint32_t W = 4096, H = 16;
+    ShaderScene scene;
+    scene.width = W;
+    scene.height = H;
+    scene.color.assign(W * H, pack_rgb(32, 32, 32));
+    scene.depth.assign(W * H, 1.0f);
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 2040; x < 2056; ++x) {
+            scene.color[y * W + x] = pack_rgb(255, 255, 255);
+        }
+    }
+    scene.settings.depth_convention = static_cast<int32_t>(depthxr::DepthConvention::StandardZ);
+    scene.settings.separation = 4.0f;
+    scene.settings.max_disparity_pct = 4.0f;
+
+    const ShaderFrame frame = rig.render(scene);
+    const double want = model_disparity_px(1.0f, 0.35f, 4.0f, static_cast<float>(W));
+    const double left = bright_centroid_x(frame.left, W, H / 2);
+    const double right = bright_centroid_x(frame.right, W, H / 2);
+    std::printf("  Far marker drawn at 2047.5: left eye %.1f, right eye %.1f (model shift %.1f px)\n", left, right, want);
+    EXPECT_TRUE(std::fabs(left - (2047.5 - want)) < 1.0 && std::fabs(right - (2047.5 + want)) < 1.0,
+        "Shader moves the far field by the full disparity on a 4096 pixel wide eye");
+}
+
 void test_auto_depth_aligner_and_lens_distortion(depthxr::test::StereoShaderRig& rig) {
     constexpr uint32_t W = depthxr::DepthAligner::kGridWidth;
     constexpr uint32_t H = depthxr::DepthAligner::kGridHeight;
@@ -843,6 +881,7 @@ int main() {
         test_hlsl_dibr_stereo_compute_pipeline(rig);
         test_hlsl_furry_bloom_ghosting_elimination(rig);
         test_shader_depth_and_disparity(rig);
+        test_shader_wide_disparity_reaches_the_far_field(rig);
     }
     test_auto_depth_aligner_and_lens_distortion(rig);
 
