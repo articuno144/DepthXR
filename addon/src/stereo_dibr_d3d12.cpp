@@ -201,7 +201,7 @@ public:
         fence_handle_.reset(h_fence);
 
         initialized_ = true;
-        reshade::log::message(reshade::log::level::info, "[DepthXR] D3D12 Stereo DIBR engine initialized.");
+        reshade::log::message(reshade::log::level::info, "D3D12 Stereo DIBR engine initialized.");
         return true;
     }
 
@@ -350,7 +350,7 @@ public:
                 align_readback_->Unmap(0, &wr);
                 if (rep.locked_now || rep.updated_now) {
                     char amsg[256] = {};
-                    std::snprintf(amsg, sizeof(amsg), "[DepthXR] Depth alignment %s: %s",
+                    std::snprintf(amsg, sizeof(amsg), "Depth alignment %s: %s",
                         rep.locked_now ? "locked" : "updated", aligner_.status_text().c_str());
                     reshade::log::message(reshade::log::level::info, amsg);
                 }
@@ -656,7 +656,7 @@ private:
         pd.SampleDesc.Count = 1;
         if (FAILED(device_->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso_blit_)))) {
             reshade::log::message(reshade::log::level::warning,
-                "[DepthXR] The desktop preview stays off. It cannot be drawn in the format of the game's back buffer.");
+                "The desktop preview stays off. It cannot be drawn in the format of the game's back buffer.");
         }
     }
 

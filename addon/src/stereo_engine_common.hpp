@@ -79,7 +79,7 @@ inline DXGI_FORMAT to_color_srv_dxgi(DXGI_FORMAT fmt) noexcept {
 
 // Logs why an engine cannot start and returns false, so a failing step reads "return engine_start_failed(...)".
 inline bool engine_start_failed(const char* api_tag, const char* reason) {
-    const std::string msg = std::string("[DepthXR] The ") + api_tag + " stereo engine cannot start: " + reason;
+    const std::string msg = std::string("The ") + api_tag + " stereo engine cannot start: " + reason;
     reshade::log::message(reshade::log::level::error, msg.c_str());
     return false;
 }
@@ -105,7 +105,7 @@ inline bool compile_stereo_cs(
     if (FAILED(hr)) {
         char hr_text[32] = {};
         std::snprintf(hr_text, sizeof(hr_text), "HRESULT 0x%08lX", static_cast<unsigned long>(hr));
-        const std::string msg = std::string("[DepthXR ") + api_tag + "] HLSL compile error in " + entry + ": " +
+        const std::string msg = std::string(api_tag) + " HLSL compile error in " + entry + ": " +
                                 (errors ? static_cast<const char*>(errors->GetBufferPointer()) : hr_text);
         reshade::log::message(reshade::log::level::error, msg.c_str());
         return false;

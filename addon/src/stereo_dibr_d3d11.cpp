@@ -128,7 +128,7 @@ public:
         }
 
         initialized_ = true;
-        reshade::log::message(reshade::log::level::info, "[DepthXR] D3D11 Stereo DIBR engine initialized.");
+        reshade::log::message(reshade::log::level::info, "D3D11 Stereo DIBR engine initialized.");
         return true;
     }
 
@@ -260,7 +260,7 @@ public:
                 align_copy_pending_ = false;
                 if (rep.locked_now || rep.updated_now) {
                     char amsg[256] = {};
-                    std::snprintf(amsg, sizeof(amsg), "[DepthXR] Depth alignment %s: %s",
+                    std::snprintf(amsg, sizeof(amsg), "Depth alignment %s: %s",
                         rep.locked_now ? "locked" : "updated", aligner_.status_text().c_str());
                     reshade::log::message(reshade::log::level::info, amsg);
                 }

@@ -145,7 +145,7 @@ bool try_launch_host(bool manual) {
     const std::wstring host_exe = resolve_host_exe_path();
     if (host_exe.empty()) {
         reshade::log::message(reshade::log::level::warning,
-            "[DepthXR] Auto-launch skipped: DepthXRHost.exe path not found (set host_exe_path in DepthXR.json or run DepthXRHost.exe once).");
+            "Auto-launch skipped: DepthXRHost.exe path not found (set host_exe_path in DepthXR.json or run DepthXRHost.exe once).");
         if (manual) {
             set_toast("DepthXRHost.exe not found! Run DepthXRHost once or set host_exe_path.", 5.0f);
         }
@@ -177,13 +177,13 @@ bool try_launch_host(bool manual) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         reshade::log::message(reshade::log::level::info,
-            "[DepthXR] Auto-launched DepthXRHost.exe (minimized, inherited privileges, auto-exit enabled).");
+            "Auto-launched DepthXRHost.exe (minimized, inherited privileges, auto-exit enabled).");
         set_toast("DepthXR: Connecting to PICO Space Pro 3D...", 4.5f);
         return true;
     }
 
     char err_msg[192] = {};
-    std::snprintf(err_msg, sizeof(err_msg), "[DepthXR] Failed to auto-launch DepthXRHost.exe (err=%lu)", GetLastError());
+    std::snprintf(err_msg, sizeof(err_msg), "Failed to auto-launch DepthXRHost.exe (err=%lu)", GetLastError());
     reshade::log::message(reshade::log::level::warning, err_msg);
     if (manual) {
         set_toast(err_msg, 5.0f);
@@ -323,18 +323,18 @@ void load_profile() {
     switch (profile.status) {
         case ProfileLoad::Status::Loaded:
             reshade::log::message(reshade::log::level::info,
-                ("[DepthXR] Loaded per-game stereo profile: " + shown_path).c_str());
+                ("Loaded per-game stereo profile: " + shown_path).c_str());
             break;
         case ProfileLoad::Status::NotJson:
             reshade::log::message(reshade::log::level::warning,
-                ("[DepthXR] " + shown_path + " is not a JSON object, so the default settings are used.").c_str());
+                (shown_path + " is not a JSON object, so the default settings are used.").c_str());
             break;
         case ProfileLoad::Status::Missing:
             break;
     }
     for (const std::string& key : profile.ignored_keys) {
         reshade::log::message(reshade::log::level::warning,
-            ("[DepthXR] DepthXR.json: \"" + key + "\" has the wrong value type and keeps its default.").c_str());
+            ("DepthXR.json: \"" + key + "\" has the wrong value type and keeps its default.").c_str());
     }
 }
 
@@ -345,9 +345,9 @@ void init_ipc_and_profile() {
     load_profile();
 
     if (g_state.ipc.create_or_open(kIpcSharedMemoryName)) {
-        reshade::log::message(reshade::log::level::info, "[DepthXR] Shared memory IPC ready.");
+        reshade::log::message(reshade::log::level::info, "Shared memory IPC ready.");
     } else {
-        reshade::log::message(reshade::log::level::error, "[DepthXR] Failed to open shared memory IPC!");
+        reshade::log::message(reshade::log::level::error, "Failed to open shared memory IPC!");
     }
 }
 
@@ -355,7 +355,7 @@ void on_init_device(device* dev) {
     if (!dev) return;
     const auto api = dev->get_api();
     if (api != device_api::d3d11 && api != device_api::d3d12) {
-        std::string msg = std::string("[DepthXR] Ignoring non-D3D11/12 device: ") + api_to_string(api);
+        std::string msg = std::string("Ignoring non-D3D11/12 device: ") + api_to_string(api);
         reshade::log::message(reshade::log::level::info, msg.c_str());
     }
 }
@@ -536,7 +536,7 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
             g_state.failed_device = dev;
             g_state.active_runtime = nullptr;
             reshade::log::message(reshade::log::level::error,
-                "[DepthXR] Stereo 3D stays off for this graphics device. The line above says why.");
+                "Stereo 3D stays off for this graphics device. The line above says why.");
             set_toast("DepthXR cannot run on this game's graphics device. ReShade.log has the reason.", 10.0f);
             return;
         }
@@ -589,18 +589,18 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
         const auto cands = g_state.depth_tracker.get_last_frame_candidates();
         char dbg[320] = {};
         if (cands.empty()) {
-            std::snprintf(dbg, sizeof(dbg), "[DepthXR] Depth diag (frame %llu): 0 candidates seen (bb=%ux%u) | selected=%s",
+            std::snprintf(dbg, sizeof(dbg), "Depth diag (frame %llu): 0 candidates seen (bb=%ux%u) | selected=%s",
                 static_cast<unsigned long long>(frame), bb_w, bb_h, depth.summary.c_str());
             reshade::log::message(reshade::log::level::info, dbg);
         } else {
-            std::snprintf(dbg, sizeof(dbg), "[DepthXR] Depth diag (frame %llu): %zu cands (bb=%ux%u) | selected=%s",
+            std::snprintf(dbg, sizeof(dbg), "Depth diag (frame %llu): %zu cands (bb=%ux%u) | selected=%s",
                 static_cast<unsigned long long>(frame), cands.size(), bb_w, bb_h, depth.summary.c_str());
             reshade::log::message(reshade::log::level::info, dbg);
             const size_t show_n = std::min<size_t>(cands.size(), 8);
             for (size_t i = 0; i < show_n; ++i) {
                 const auto& c = cands[i];
                 std::snprintf(dbg, sizeof(dbg),
-                    "[DepthXR]   cand[%zu]: %ux%u samples=%u fmt=%u draws=%u verts=%llu clears=%u hasClear=%u clearZ=%.3f snap=%u vp=(%.0f,%.0f,%.0f,%.0f) score=%.0f",
+                    "  cand[%zu]: %ux%u samples=%u fmt=%u draws=%u verts=%llu clears=%u hasClear=%u clearZ=%.3f snap=%u vp=(%.0f,%.0f,%.0f,%.0f) score=%.0f",
                     i, c.width, c.height, c.sample_count, static_cast<unsigned>(c.format),
                     c.draw_calls, static_cast<unsigned long long>(c.vertices),
                     c.clear_count, c.has_clear_depth ? 1u : 0u, c.last_clear_depth,
@@ -661,6 +661,8 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
     if (streaming != g_state.was_streaming) {
         g_state.was_streaming = streaming;
         if (!streaming && g_state.ipc) {
+            reshade::log::message(reshade::log::level::warning,
+                "Another game is already streaming to the headset, so this one is not shown there.");
             set_toast("DepthXR: another game is already streaming to the headset.", 6.0f);
         }
     }
