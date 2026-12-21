@@ -845,6 +845,42 @@ void test_shader_reads_depth_inside_the_viewport_only(StereoShaderRig& rig) {
     EXPECT_TRUE(wrong_flipped == 0, "Shader flips depth inside the game's viewport");
 }
 
+void test_shader_keeps_the_picture_in_order_at_the_side_edges(StereoShaderRig& rig) {
+    constexpr uint32_t W = 1024, H = 16, kRow = 8;
+    // A far wall. Red numbers the columns from the left edge, green from the right edge.
+    ShaderScene scene;
+    scene.width = W;
+    scene.height = H;
+    scene.color.resize(W * H);
+    scene.depth.assign(W * H, 1.0f);
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            scene.color[y * W + x] = pack_rgb(static_cast<int>(std::min(x, 255u)), static_cast<int>(std::min(W - 1 - x, 255u)), 128);
+        }
+    }
+    scene.settings.depth_convention = static_cast<int32_t>(depthxr::DepthConvention::StandardZ);
+    scene.settings.separation = 4.0f;
+    scene.settings.max_disparity_pct = 6.0f;
+
+    const ShaderFrame frame = rig.render(scene);
+
+    // The far wall moves 31.5 pixels outwards, and the shift fades to nothing at the side edge it
+    // moves towards. Walking away from that edge the picture must keep its order and may squeeze up
+    // to 16 source columns into one, which is what the default settings do too.
+    int worst_jump_left = 0, worst_jump_right = 0, backward_steps = 0;
+    for (uint32_t i = 0; i + 1 < 80; ++i) {
+        const int step_left = red_of(frame.left[kRow * W + i + 1]) - red_of(frame.left[kRow * W + i]);
+        const int step_right = green_of(frame.right[kRow * W + (W - 2 - i)]) - green_of(frame.right[kRow * W + (W - 1 - i)]);
+        worst_jump_left = std::max(worst_jump_left, step_left);
+        worst_jump_right = std::max(worst_jump_right, step_right);
+        backward_steps += (step_left < -1) + (step_right < -1);
+    }
+    std::printf("  Largest jump between neighbouring columns at the side edges: left eye %d, right eye %d, backward steps %d\n",
+        worst_jump_left, worst_jump_right, backward_steps);
+    EXPECT_TRUE(worst_jump_left <= 18 && worst_jump_right <= 18 && backward_steps == 0,
+        "Shader keeps the picture in order at the side edges at the largest disparity");
+}
+
 void test_auto_depth_aligner_and_lens_distortion(depthxr::test::StereoShaderRig& rig) {
     constexpr uint32_t W = depthxr::DepthAligner::kGridWidth;
     constexpr uint32_t H = depthxr::DepthAligner::kGridHeight;
@@ -1065,6 +1101,7 @@ int main() {
         test_shader_scene_beside_a_hud_keeps_its_depth(rig);
         test_shader_hud_parallax_moves_the_hud_as_one_piece(rig);
         test_shader_reads_depth_inside_the_viewport_only(rig);
+        test_shader_keeps_the_picture_in_order_at_the_side_edges(rig);
     }
     test_auto_depth_aligner_and_lens_distortion(rig);
 

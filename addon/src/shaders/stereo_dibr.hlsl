@@ -330,9 +330,12 @@ void CS_PrepareDepth(uint3 dtid : SV_DispatchThreadID)
         ? HudDisparityPx(float(gOutSize.x))
         : ComputeDisparityPx(effectiveLin, float(gOutSize.x));
 
+    // The shift fades to nothing at the side edges, so no eye needs picture from outside the frame.
+    // The fade is 1.6 times as wide as the shift at least. Any narrower and its steepest part would
+    // move a column past its neighbour and fold the picture over itself.
     float edgeMargin = min(uv.x, 1.0f - uv.x);
-    float edgeFade = smoothstep(0.0f, 0.032f, edgeMargin);
-    dispPx *= edgeFade;
+    float fadeWidth = max(0.032f, 1.6f * abs(dispPx) * invSize.x);
+    dispPx *= smoothstep(0.0f, fadeWidth, edgeMargin);
 
     gPrepDepthOut[dtid.xy] = float4(dispPx, effectiveLin, hudMask, saturate(edgeSpan * 4.0f));
 }
