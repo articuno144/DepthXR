@@ -46,14 +46,11 @@ public:
         aligned_votes_ = 0;
         misaligned_votes_ = 0;
         pending_update_votes_ = 0;
-        last_ratio_ = 1.0f;
         status_text_ = "Calibrating...";
     }
 
     DepthAlignState state() const noexcept { return state_; }
-    bool is_locked() const noexcept { return state_ != DepthAlignState::Calibrating; }
     const DepthAlignmentParams& params() const noexcept { return locked_params_; }
-    float last_improvement_ratio() const noexcept { return last_ratio_; }
     const std::string& status_text() const noexcept { return status_text_; }
 
     bool should_sample(uint64_t frame_index, uint64_t last_dispatch_frame) const noexcept {
@@ -435,7 +432,6 @@ public:
         report.best_score = best_score;
         report.improvement_ratio = ratio;
         report.frame_best = best;
-        last_ratio_ = ratio;
 
         switch (state_) {
             case DepthAlignState::Calibrating:
@@ -592,7 +588,6 @@ private:
     int aligned_votes_ = 0;
     int misaligned_votes_ = 0;
     int pending_update_votes_ = 0;
-    float last_ratio_ = 1.0f;
     std::string status_text_ = "Calibrating...";
 };
 

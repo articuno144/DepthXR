@@ -381,7 +381,7 @@ void UpdateEyeHit(
             }
         }
     }
-    else if (!depthCont || span > maxContSpan || span <= 0.0f)
+    else
     {
         if (prevCloser)
         {
