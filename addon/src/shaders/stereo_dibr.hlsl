@@ -329,6 +329,12 @@ RWTexture2D<float4> gRawRightOut    : register(u1);
 // One thread group of 64 pixels and the reach of the search on both sides.
 groupshared float4 sPrepTile[64 + 2 * kMaxSearchRadius];
 
+// What the alpha of a raw eye pixel tells CS_TemporalInpaint. Below 0.05 the pixel is a hole. A
+// scene pixel carries its depth, from 0.10 for the nearest to 1 for the farthest. A HUD pixel
+// carries kHudAlpha, which lies between the two, and everything from kSceneAlpha up is scene.
+static const float kHudAlpha   = 0.075f;
+static const float kSceneAlpha = 0.09f;
+
 void UpdateEyeHit(
     float targetX,
     int xs,
@@ -448,8 +454,8 @@ void CS_StereoSynthesize(
         float hudUvR = saturate(uv.x + centerInfo.x * invW);
         float3 colL  = SoftTonemapSDR(gSourceColorTex.SampleLevel(gLinearClamp, float2(hudUvL, uv.y), 0).rgb);
         float3 colR  = SoftTonemapSDR(gSourceColorTex.SampleLevel(gLinearClamp, float2(hudUvR, uv.y), 0).rgb);
-        gRawLeftOut[outCoord]  = float4(colL, 1.0f);
-        gRawRightOut[outCoord] = float4(colR, 1.0f);
+        gRawLeftOut[outCoord]  = float4(colL, kHudAlpha);
+        gRawRightOut[outCoord] = float4(colR, kHudAlpha);
         return;
     }
 
@@ -642,7 +648,7 @@ float3 DecontaminateEdgeFringe(
     }
 
     int bgRefBase = max(16 - distToHole, 4);
-    float bgDepthFloor = max(0.05f, center.a - 0.06f);
+    float bgDepthFloor = max(kSceneAlpha, center.a - 0.06f);
     float3 refAccum = float3(0.0f, 0.0f, 0.0f);
     float  refW     = 0.0f;
 
@@ -754,7 +760,7 @@ float3 FillDisocclusionHole(
         }
     }
 
-    float minValidBgAlpha = hasFgEdge ? (fgAlpha + 0.03f) : 0.05f;
+    float minValidBgAlpha = (hasFgEdge && fgAlpha >= kSceneAlpha) ? (fgAlpha + 0.03f) : kSceneAlpha;
     float maxBgAlpha = 0.0f;
     int   bgRunCount = 0;
     int   stopStep   = 112;
@@ -764,7 +770,7 @@ float3 FillDisocclusionHole(
         if (step > stopStep) break;
         int2 nCoord = clamp(coord + int2(step * bgDir, 0), int2(0, 0), maxCoord);
         float a = rawEye.Load(int3(nCoord, 0)).a;
-        if (a >= 0.05f)
+        if (a >= kSceneAlpha)
         {
             maxBgAlpha = max(maxBgAlpha, a);
             if (a >= minValidBgAlpha)
@@ -786,12 +792,12 @@ float3 FillDisocclusionHole(
         }
     }
 
-    if (maxBgAlpha < 0.05f)
+    if (maxBgAlpha < kSceneAlpha)
     {
         return center.rgb;
     }
 
-    float bgFloor = max(0.05f, maxBgAlpha - 0.10f);
+    float bgFloor = max(kSceneAlpha, maxBgAlpha - 0.10f);
     bool hasFg     = (hasFgEdge && fgNear.a < bgFloor - 0.03f);
     bool hasFgDeep = (hasFgEdge && fgDeep.a >= 0.05f && fgDeep.a < bgFloor - 0.03f);
 
@@ -939,11 +945,15 @@ float3 InpaintEyePixel(
     int  bgDir    = (eyeSign < 0.0f) ? -1 : 1;
     int2 maxCoord = int2(gOutSize) - int2(1, 1);
 
-    if (center.a >= 0.05f)
+    if (center.a < 0.05f)
     {
-        return DecontaminateEdgeFringe(rawEye, coord, center, bgDir, maxCoord);
+        return FillDisocclusionHole(rawEye, prevEye, coord, center, bgDir, maxCoord);
     }
-    return FillDisocclusionHole(rawEye, prevEye, coord, center, bgDir, maxCoord);
+    if (center.a < kSceneAlpha)
+    {
+        return center.rgb;
+    }
+    return DecontaminateEdgeFringe(rawEye, coord, center, bgDir, maxCoord);
 }
 
 [numthreads(8, 8, 1)]

@@ -666,6 +666,59 @@ void test_shader_wide_disparity_reaches_the_far_field(StereoShaderRig& rig) {
         "Shader moves the far field by the full disparity on a 4096 pixel wide eye");
 }
 
+void test_shader_hud_is_left_alone_and_fills_no_hole(StereoShaderRig& rig) {
+    constexpr uint32_t W = 512, H = 64;
+    constexpr uint32_t kHudX0 = 150, kHudX1 = 214, kObjectX1 = 290, kY0 = 8, kY1 = 56;
+    // A far textured wall. In front of it a HUD panel with two-pixel stripes at the near plane, and
+    // right beside the panel an object that pops out of the screen.
+    ShaderScene scene;
+    scene.width = W;
+    scene.height = H;
+    scene.color.resize(W * H);
+    scene.depth.resize(W * H);
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            uint32_t color = pack_rgb(40 + static_cast<int>((x * 7 + y * 3) % 32), 60, 200);
+            float depth = 1.0f;
+            if (y >= kY0 && y < kY1 && x >= kHudX0 && x < kHudX1) {
+                color = (((x - kHudX0) / 2) % 2) ? pack_rgb(20, 230, 40) : pack_rgb(250, 250, 250);
+                depth = 0.0f;
+            } else if (y >= kY0 && y < kY1 && x >= kHudX1 && x < kObjectX1) {
+                color = pack_rgb(220, 20, 20);
+                depth = raw_depth_of(0.02f);
+            }
+            scene.color[y * W + x] = color;
+            scene.depth[y * W + x] = depth;
+        }
+    }
+    scene.settings.depth_convention = static_cast<int32_t>(depthxr::DepthConvention::StandardZ);
+    scene.settings.separation = 2.0f;
+    scene.settings.max_disparity_pct = 4.0f;
+
+    const ShaderFrame frame = rig.render(scene);
+
+    int changed_hud_pixels = 0;
+    for (uint32_t y = kY0; y < kY1; ++y) {
+        for (uint32_t x = kHudX0; x < kHudX1; ++x) {
+            const uint32_t want = scene.color[y * W + x] & 0x00FFFFFFu;
+            changed_hud_pixels += ((frame.left[y * W + x] & 0x00FFFFFFu) != want);
+            changed_hud_pixels += ((frame.right[y * W + x] & 0x00FFFFFFu) != want);
+        }
+    }
+
+    // In the left eye the object moves right by 12 pixels and uncovers x in [214, 226).
+    int max_hole_green = 0;
+    for (uint32_t y = kY0 + 8; y < kY1 - 8; ++y) {
+        for (uint32_t x = kHudX1 + 1; x <= kHudX1 + 11; ++x) {
+            max_hole_green = std::max(max_hole_green, green_of(frame.left[y * W + x]));
+        }
+    }
+    std::printf("  HUD pixels changed in either eye: %d, brightest green in the hole beside the HUD: %d (HUD 230 to 250, wall 60)\n",
+        changed_hud_pixels, max_hole_green);
+    EXPECT_TRUE(changed_hud_pixels == 0, "Shader leaves every HUD pixel as the game drew it");
+    EXPECT_TRUE(max_hole_green < 100, "Shader does not fill a hole beside the HUD with HUD colours");
+}
+
 void test_auto_depth_aligner_and_lens_distortion(depthxr::test::StereoShaderRig& rig) {
     constexpr uint32_t W = depthxr::DepthAligner::kGridWidth;
     constexpr uint32_t H = depthxr::DepthAligner::kGridHeight;
@@ -882,6 +935,7 @@ int main() {
         test_hlsl_furry_bloom_ghosting_elimination(rig);
         test_shader_depth_and_disparity(rig);
         test_shader_wide_disparity_reaches_the_far_field(rig);
+        test_shader_hud_is_left_alone_and_fills_no_hole(rig);
     }
     test_auto_depth_aligner_and_lens_distortion(rig);
 
