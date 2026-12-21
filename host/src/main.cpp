@@ -616,8 +616,12 @@ int main(int argc, char** argv) {
 
         if (!backend_initialized) {
             if (has_frame || (eager_session && consumer.ensure_default_device())) {
+                // A runtime that is missing, or that rejects this configuration, fails the same
+                // way every time, so the gap widens instead of asking twice a second forever.
+                const double retry_gap_sec = std::min(30.0,
+                    1.5 * static_cast<double>(1 << std::min(consecutive_init_failures, 5)));
                 const bool retry_ready = !last_retry_tp.has_value() ||
-                    std::chrono::duration<double>(now_tp - *last_retry_tp).count() >= 1.5;
+                    std::chrono::duration<double>(now_tp - *last_retry_tp).count() >= retry_gap_sec;
                 if (retry_ready) {
                     last_retry_tp = now_tp;
                     if (consecutive_init_failures == 0) {
@@ -730,10 +734,17 @@ int main(int argc, char** argv) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 }
             } else {
+                consecutive_init_failures += 1;
+                depthxr::HeadsetTelemetry failed_t{};
+                failed_t.connected = false;
+                failed_t.status_message = telemetry.status_message;
+                consumer.publish_host_telemetry(backend->display_name(), failed_t);
                 std::fprintf(stderr, "[DepthXRHost] submit_stereo_frame failed (%s) -> resetting backend.\n",
                     telemetry.status_message.c_str());
+                std::fflush(stderr);
                 backend->shutdown();
                 backend_initialized = false;
+                logged_live_banner = false;
             }
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(16));

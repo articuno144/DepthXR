@@ -893,13 +893,24 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
     }
     had_valid_input_ = has_valid_input;
 
+    bool swapchains_ready = true;
     if (has_valid_input) {
         std::string sc_err;
         if (!ensure_swapchains(frame.width, frame.height, frame.dxgi_format, sc_err)) {
-            out_telemetry.status_message = sc_err;
-            return false;
+            // A runtime that rejects this size or format will reject it again, so dropping the
+            // session here would only flip the headset in and out. The session stays up and the
+            // frame is skipped.
+            swapchains_ready = false;
+            if (sc_err != swapchain_error_) {
+                swapchain_error_ = sc_err;
+                std::fprintf(stderr, "[PicoSpaceProOpenXR] %s\n", sc_err.c_str());
+                std::fflush(stderr);
+            }
+        } else {
+            swapchain_error_.clear();
         }
     }
+    const bool render_eyes = has_valid_input && swapchains_ready;
 
     XrFrameWaitInfo fwi{ XR_TYPE_FRAME_WAIT_INFO };
     XrFrameState fs{ XR_TYPE_FRAME_STATE };
@@ -1012,7 +1023,7 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
     out_telemetry.effective_flip_x = flip_x;
     out_telemetry.effective_flip_y = flip_y;
 
-    if (fs.shouldRender && has_valid_input) {
+    if (fs.shouldRender && render_eyes) {
         ID3D11Texture2D* src_left = swap_eyes ? frame.right_texture : frame.left_texture;
         ID3D11Texture2D* src_right = swap_eyes ? frame.left_texture : frame.right_texture;
 
@@ -1125,9 +1136,13 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
     if (fs.predictedDisplayPeriod > 0) {
         out_telemetry.display_refresh_hz = 1e9f / static_cast<float>(fs.predictedDisplayPeriod);
     }
-    out_telemetry.status_message = use_cyl
-        ? "Streaming Stereo Cylinder Layer to PICO Space Pro"
-        : "Streaming Stereo Quad Layer to PICO Space Pro";
+    if (!swapchains_ready) {
+        out_telemetry.status_message = swapchain_error_;
+    } else {
+        out_telemetry.status_message = use_cyl
+            ? "Streaming Stereo Cylinder Layer to PICO Space Pro"
+            : "Streaming Stereo Quad Layer to PICO Space Pro";
+    }
     return true;
 }
 
