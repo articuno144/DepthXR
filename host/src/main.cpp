@@ -256,7 +256,7 @@ int main(int argc, char** argv) {
             value = argv[++i];
             return true;
         };
-        auto take_meters = [&](float lo, float hi, float& out) {
+        auto take_number = [&](float lo, float hi, float& out) {
             if (!take_value()) return false;
             char* end = nullptr;
             const double v = std::strtod(value, &end);
@@ -318,9 +318,9 @@ int main(int argc, char** argv) {
         } else if (arg == "--swap-eyes") {
             init_cfg.swap_eyes = true;
         } else if (arg == "--width") {
-            if (!take_meters(0.8f, 6.0f, cli_width_override)) return kExitUsage;
+            if (!take_number(0.8f, 6.0f, cli_width_override)) return kExitUsage;
         } else if (arg == "--height-offset") {
-            if (!take_meters(-1.5f, 1.5f, cli_height_offset_m)) return kExitUsage;
+            if (!take_number(-1.5f, 1.5f, cli_height_offset_m)) return kExitUsage;
         } else if (arg == "--auto-exit") {
             auto_exit = true;
         } else if (arg == "--minimized") {
@@ -340,7 +340,7 @@ int main(int argc, char** argv) {
             if (!take_count(exit_after_depth_frames)) return kExitUsage;
         } else if (arg == "--timeout-sec") {
             float secs = 0.0f;
-            if (!take_meters(0.0f, 86400.0f, secs)) return kExitUsage;
+            if (!take_number(0.0f, 86400.0f, secs)) return kExitUsage;
             timeout_sec = secs;
         } else {
             report_bad_argument(arg, "Unknown option");
