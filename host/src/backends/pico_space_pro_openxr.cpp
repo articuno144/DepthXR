@@ -407,7 +407,7 @@ bool PicoSpaceProOpenXRBackend::initialize(
     // The game's shared eye textures live on the game's adapter, so the device cannot move to
     // the runtime's. Say which two GPUs disagree instead of retrying an opaque xrCreateSession.
     LUID device_luid{};
-    const bool have_device_luid = device_adapter_luid(d3d11_device_, device_luid);
+    const bool have_device_luid = device_adapter_luid(d3d11_device_.Get(), device_luid);
     if (have_device_luid &&
         (gfx_reqs.adapterLuid.LowPart != 0 || gfx_reqs.adapterLuid.HighPart != 0) &&
         (device_luid.LowPart != gfx_reqs.adapterLuid.LowPart ||
@@ -429,7 +429,7 @@ bool PicoSpaceProOpenXRBackend::initialize(
     }
 
     XrGraphicsBindingD3D11KHR binding{ XR_TYPE_GRAPHICS_BINDING_D3D11_KHR };
-    binding.device = d3d11_device_;
+    binding.device = d3d11_device_.Get();
 
     XrSessionCreateInfoOverlayEXTX overlay_ci{ XR_TYPE_SESSION_CREATE_INFO_OVERLAY_EXTX };
     overlay_ci.next = &binding;
