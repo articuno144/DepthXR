@@ -41,6 +41,10 @@ jobs:
       - name: Build DepthXR.addon64, DepthXRHost.exe, and tests
         run: cmake --build build --parallel
 
+      # The runner has no GPU and runs elevated, which rules out the cases labelled gpu.
+      - name: Run the tests that need neither a GPU nor a headset
+        run: ctest --test-dir build -LE gpu --output-on-failure
+
       - name: Package portable win64 release ZIP
         shell: pwsh
         run: |
