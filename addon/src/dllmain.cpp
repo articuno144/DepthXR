@@ -675,9 +675,13 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
     }
 }
 
-void on_reshade_finish_effects(effect_runtime* runtime, command_list* cmd_list, resource_view, resource_view) {
+void on_reshade_finish_effects(effect_runtime* runtime, command_list* cmd_list, resource_view rtv, resource_view) {
     std::lock_guard<std::mutex> lock(g_state.mutex);
     if (runtime != g_state.active_runtime) return;
+    // The effects are not always drawn into the back buffer. ReShade renders them into a copy of a
+    // multisampled back buffer and writes that back later, and another add-on may run them on a
+    // target of its own. The frame is then taken at Present, when the back buffer is complete.
+    if (runtime->get_device()->get_resource_from_view(rtv).handle != runtime->get_current_back_buffer().handle) return;
     g_state.processed_in_finish_effects = true;
     run_stereo_frame(runtime, cmd_list, false);
 }
