@@ -6,11 +6,10 @@
 #include <depthxr/win_sync.hpp>
 
 #include "profile_store.hpp"
-#include "stereo_dibr_hlsl.hpp"
+#include "stereo_shader_rig.hpp"
 
 #include <d3d11_4.h>
 #include <d3d12.h>
-#include <d3dcompiler.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
@@ -286,32 +285,7 @@ void test_d3d11_and_d3d12_zero_copy_gpu_interop() {
     }
 }
 
-void test_hlsl_dibr_stereo_compute_pipeline() {
-    ComPtr<ID3D11Device> dev;
-    ComPtr<ID3D11DeviceContext> ctx;
-    const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2, D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
-        EXPECT_TRUE(false, "Create D3D11 device for HLSL stereo shader test");
-        return;
-    }
-
-    auto compile_cs = [&](const char* entry, ComPtr<ID3D11ComputeShader>& out_cs) -> bool {
-        ComPtr<ID3DBlob> blob, err;
-        if (FAILED(D3DCompile(depthxr::kStereoDibrHlslSource, std::strlen(depthxr::kStereoDibrHlslSource),
-                              "stereo_dibr.hlsl", nullptr, nullptr, entry, "cs_5_0",
-                              D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err))) {
-            if (err) std::fprintf(stderr, "HLSL error (%s): %s\n", entry, static_cast<const char*>(err->GetBufferPointer()));
-            return false;
-        }
-        return SUCCEEDED(dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &out_cs));
-    };
-
-    ComPtr<ID3D11ComputeShader> cs_prep, cs_synth, cs_inpaint;
-    EXPECT_TRUE(compile_cs("CS_PrepareDepth", cs_prep) &&
-                compile_cs("CS_StereoSynthesize", cs_synth) &&
-                compile_cs("CS_TemporalInpaint", cs_inpaint),
-                "Compile all 3 HLSL DIBR stereo compute shaders");
-
+void test_hlsl_dibr_stereo_compute_pipeline(depthxr::test::StereoShaderRig& rig) {
     // Construct synthetic 3D scene (256x128):
     // - Background wall (blue, Reversed-Z raw=0.05 -> far)
     // - Foreground box in center [104..152, 40..88] (red, Reversed-Z raw=0.85 -> near)
@@ -334,112 +308,18 @@ void test_hlsl_dibr_stereo_compute_pipeline() {
         }
     }
 
-    auto make_tex = [&](DXGI_FORMAT fmt, UINT bind, const void* init, UINT pitch,
-                        ComPtr<ID3D11Texture2D>& tex, ComPtr<ID3D11ShaderResourceView>* srv, ComPtr<ID3D11UnorderedAccessView>* uav) {
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
-        td.Format = fmt; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = bind;
-        D3D11_SUBRESOURCE_DATA sd{ init, pitch, 0 };
-        dev->CreateTexture2D(&td, init ? &sd : nullptr, &tex);
-        if (srv) dev->CreateShaderResourceView(tex.Get(), nullptr, srv->GetAddressOf());
-        if (uav) dev->CreateUnorderedAccessView(tex.Get(), nullptr, uav->GetAddressOf());
-    };
+    depthxr::test::ShaderScene scene;
+    scene.width = W;
+    scene.height = H;
+    scene.color = std::move(color_data);
+    scene.depth = std::move(depth_data);
+    scene.settings.separation = 2.0f;
+    scene.settings.max_disparity_pct = 4.0f;
+    scene.settings.depth_convention = static_cast<int32_t>(depthxr::DepthConvention::ReversedZ);
 
-    ComPtr<ID3D11Texture2D> color_t, depth_t, prep_t, raw_l, raw_r, out_l, out_r;
-    ComPtr<ID3D11ShaderResourceView> color_srv, depth_srv, prep_srv, raw_l_srv, raw_r_srv, out_l_srv, out_r_srv;
-    ComPtr<ID3D11UnorderedAccessView> prep_uav, raw_l_uav, raw_r_uav, out_l_uav, out_r_uav;
-
-    make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, color_data.data(), W * 4, color_t, &color_srv, nullptr);
-    make_tex(DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE, depth_data.data(), W * 4, depth_t, &depth_srv, nullptr);
-    make_tex(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, nullptr, 0, prep_t, &prep_srv, &prep_uav);
-    make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, nullptr, 0, raw_l, &raw_l_srv, &raw_l_uav);
-    make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, nullptr, 0, raw_r, &raw_r_srv, &raw_r_uav);
-    make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, nullptr, 0, out_l, &out_l_srv, &out_l_uav);
-    make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, nullptr, 0, out_r, &out_r_srv, &out_r_uav);
-
-    struct CB {
-        uint32_t cs[2]; uint32_t ds[2]; uint32_t os[2];
-        float sep, conv, max_pct, near_p, far_p, inp, temp, edge_th, hud_th, hud_off;
-        float hx, hy, mps; int32_t dil;
-        uint32_t revz, logd, flipy, hudp, valid, hist, prev, fidx;
-        float vp_ox, vp_oy, vp_sx, vp_sy;
-        float al_sx, al_sy, al_ox, al_oy;
-        float lens_k1, pad0, pad1, pad2;
-    } cb_data = {
-        {W, H}, {W, H}, {W, H},
-        2.0f, 0.35f, 4.0f, 0.1f, 100.0f, 0.95f, 0.0f, 0.08f, 0.0025f, 0.0f,
-        0.0f, 0.0f, 0.0f, 2,
-        1u, 0u, 0u, 1u, 1u, 0u, 0u, 1u,
-        0.0f, 0.0f, 1.0f, 1.0f,
-        1.0f, 1.0f, 0.0f, 0.0f,
-        0.0f, 0.0f, 0.0f, 0.0f
-    };
-    D3D11_BUFFER_DESC cbd{ sizeof(CB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
-    D3D11_SUBRESOURCE_DATA cbi{ &cb_data, 0, 0 };
-    ComPtr<ID3D11Buffer> cb;
-    dev->CreateBuffer(&cbd, &cbi, &cb);
-
-    D3D11_SAMPLER_DESC sd{};
-    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-    ComPtr<ID3D11SamplerState> samp;
-    dev->CreateSamplerState(&sd, &samp);
-
-    ID3D11Buffer* cbs[1] = { cb.Get() };
-    ID3D11SamplerState* samps[1] = { samp.Get() };
-    ID3D11ShaderResourceView* null_srvs[5] = {};
-    ID3D11UnorderedAccessView* null_uavs[2] = {};
-    ctx->CSSetConstantBuffers(0, 1, cbs);
-    ctx->CSSetSamplers(0, 1, samps);
-
-    // Dispatch all 3 passes
-    ID3D11ShaderResourceView* s1[2] = { depth_srv.Get(), color_srv.Get() };
-    ID3D11UnorderedAccessView* u1[1] = { prep_uav.Get() };
-    ctx->CSSetShader(cs_prep.Get(), nullptr, 0);
-    ctx->CSSetShaderResources(0, 2, s1);
-    ctx->CSSetUnorderedAccessViews(0, 1, u1, nullptr);
-    ctx->Dispatch(W / 8, H / 8, 1);
-    ctx->CSSetUnorderedAccessViews(0, 1, null_uavs, nullptr);
-    ctx->CSSetShaderResources(0, 2, null_srvs);
-
-    ID3D11ShaderResourceView* s2[2] = { color_srv.Get(), prep_srv.Get() };
-    ID3D11UnorderedAccessView* u2[2] = { raw_l_uav.Get(), raw_r_uav.Get() };
-    ctx->CSSetShader(cs_synth.Get(), nullptr, 0);
-    ctx->CSSetShaderResources(0, 2, s2);
-    ctx->CSSetUnorderedAccessViews(0, 2, u2, nullptr);
-    ctx->Dispatch((W + 63u) / 64u, H, 1);
-    ctx->CSSetUnorderedAccessViews(0, 2, null_uavs, nullptr);
-    ctx->CSSetShaderResources(0, 2, null_srvs);
-
-    ID3D11ShaderResourceView* s3[5] = { raw_l_srv.Get(), raw_r_srv.Get(), prep_srv.Get(), raw_l_srv.Get(), raw_r_srv.Get() };
-    ID3D11UnorderedAccessView* u3[2] = { out_l_uav.Get(), out_r_uav.Get() };
-    ctx->CSSetShader(cs_inpaint.Get(), nullptr, 0);
-    ctx->CSSetShaderResources(0, 5, s3);
-    ctx->CSSetUnorderedAccessViews(0, 2, u3, nullptr);
-    ctx->Dispatch(W / 8, H / 8, 1);
-    ctx->CSSetUnorderedAccessViews(0, 2, null_uavs, nullptr);
-
-    // Readback Left & Right eyes and measure horizontal centroid of the Red foreground box!
-    auto read_eye = [&](ID3D11Texture2D* tex) {
-        D3D11_TEXTURE2D_DESC st_d{};
-        tex->GetDesc(&st_d);
-        st_d.Usage = D3D11_USAGE_STAGING; st_d.BindFlags = 0; st_d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        ComPtr<ID3D11Texture2D> st;
-        dev->CreateTexture2D(&st_d, nullptr, &st);
-        ctx->CopyResource(st.Get(), tex);
-        D3D11_MAPPED_SUBRESOURCE m{};
-        std::vector<uint32_t> out(W * H);
-        if (SUCCEEDED(ctx->Map(st.Get(), 0, D3D11_MAP_READ, 0, &m))) {
-            for (uint32_t y = 0; y < H; ++y) {
-                std::memcpy(&out[y * W], static_cast<const uint8_t*>(m.pData) + y * m.RowPitch, W * 4);
-            }
-            ctx->Unmap(st.Get(), 0);
-        }
-        return out;
-    };
-
-    const auto left_px = read_eye(out_l.Get());
-    const auto right_px = read_eye(out_r.Get());
+    const depthxr::test::ShaderFrame frame = rig.render(scene);
+    const auto& left_px = frame.left;
+    const auto& right_px = frame.right;
 
     auto compute_red_centroid_x = [&](const std::vector<uint32_t>& img) {
         double sum_x = 0.0;
@@ -474,34 +354,7 @@ void test_hlsl_dibr_stereo_compute_pipeline() {
         "GPU DIBR HUD protection keeps 2D HUD razor sharp and unshifted");
 }
 
-void test_hlsl_furry_bloom_ghosting_elimination() {
-    ComPtr<ID3D11Device> dev;
-    ComPtr<ID3D11DeviceContext> ctx;
-    const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2, D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
-        EXPECT_TRUE(false, "Create D3D11 device for close-up fur/bloom ghosting stress test");
-        return;
-    }
-
-    auto compile_cs = [&](const char* entry, ComPtr<ID3D11ComputeShader>& out_cs) -> bool {
-        ComPtr<ID3DBlob> blob, err;
-        if (FAILED(D3DCompile(depthxr::kStereoDibrHlslSource, std::strlen(depthxr::kStereoDibrHlslSource),
-                              "stereo_dibr.hlsl", nullptr, nullptr, entry, "cs_5_0",
-                              D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err))) {
-            if (err) std::fprintf(stderr, "HLSL error (%s): %s\n", entry, static_cast<const char*>(err->GetBufferPointer()));
-            return false;
-        }
-        return SUCCEEDED(dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &out_cs));
-    };
-
-    ComPtr<ID3D11ComputeShader> cs_prep, cs_synth, cs_inpaint;
-    if (!compile_cs("CS_PrepareDepth", cs_prep) ||
-        !compile_cs("CS_StereoSynthesize", cs_synth) ||
-        !compile_cs("CS_TemporalInpaint", cs_inpaint)) {
-        EXPECT_TRUE(false, "Compile shaders for ghosting stress test");
-        return;
-    }
-
+void test_hlsl_furry_bloom_ghosting_elimination(depthxr::test::StereoShaderRig& rig) {
     // 1024x256 synthetic close-up mimicking Arknights: Endfield panda cutscene:
     //   1. Smooth dark textured diagonal-gear background (luma ~54, Reversed-Z raw=0.02 -> far +24 px)
     //   2. Close-up bright white Panda silhouette x in [240..440], y in [40..216] (luma 216, raw=0.92 -> near -15 px)
@@ -605,110 +458,22 @@ void test_hlsl_furry_bloom_ghosting_elimination() {
         }
     }
 
-    auto make_tex = [&](DXGI_FORMAT fmt, UINT bind, const void* init, UINT pitch,
-                        ComPtr<ID3D11Texture2D>& tex, ComPtr<ID3D11ShaderResourceView>* srv, ComPtr<ID3D11UnorderedAccessView>* uav) {
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1;
-        td.Format = fmt; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = bind;
-        D3D11_SUBRESOURCE_DATA sd{ init, pitch, 0 };
-        dev->CreateTexture2D(&td, init ? &sd : nullptr, &tex);
-        if (srv) dev->CreateShaderResourceView(tex.Get(), nullptr, srv->GetAddressOf());
-        if (uav) dev->CreateUnorderedAccessView(tex.Get(), nullptr, uav->GetAddressOf());
-    };
-
-    ComPtr<ID3D11Texture2D> color_t, depth_t, prep_t, raw_l, raw_r, out_l, out_r;
-    ComPtr<ID3D11ShaderResourceView> color_srv, depth_srv, prep_srv, raw_l_srv, raw_r_srv, out_l_srv, out_r_srv;
-    ComPtr<ID3D11UnorderedAccessView> prep_uav, raw_l_uav, raw_r_uav, out_l_uav, out_r_uav;
-
-    make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, color_data.data(), W * 4, color_t, &color_srv, nullptr);
-    make_tex(DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE, depth_data.data(), W * 4, depth_t, &depth_srv, nullptr);
-    make_tex(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, nullptr, 0, prep_t, &prep_srv, &prep_uav);
-    make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, nullptr, 0, raw_l, &raw_l_srv, &raw_l_uav);
-    make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, nullptr, 0, raw_r, &raw_r_srv, &raw_r_uav);
-    make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, nullptr, 0, out_l, &out_l_srv, &out_l_uav);
-    make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, nullptr, 0, out_r, &out_r_srv, &out_r_uav);
-
     // Match Endfield's exact stereo calibration scaled to 1024px wide (produces ~45 px close-up gap!)
-    struct CB {
-        uint32_t cs[2]; uint32_t ds[2]; uint32_t os[2];
-        float sep, conv, max_pct, near_p, far_p, inp, temp, edge_th, hud_th, hud_off;
-        float hx, hy, mps; int32_t dil;
-        uint32_t revz, logd, flipy, hudp, valid, hist, prev, fidx;
-        float vp_ox, vp_oy, vp_sx, vp_sy;
-        float al_sx, al_sy, al_ox, al_oy;
-        float lens_k1, pad0, pad1, pad2;
-    } cb_data = {
-        {W, H}, {W, H}, {W, H},
-        1.10f, 0.16f, 3.0f, 0.1f, 22.0f, 1.0f, 0.0f, 0.08f, 0.002f, 0.0f,
-        0.0f, 0.0f, 0.0f, 2,
-        1u, 0u, 0u, 1u, 1u, 0u, 0u, 1u,
-        0.0f, 0.0f, 1.0f, 1.0f,
-        1.0f, 1.0f, 0.0f, 0.0f,
-        0.0f, 0.0f, 0.0f, 0.0f
-    };
-    D3D11_BUFFER_DESC cbd{ sizeof(CB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
-    D3D11_SUBRESOURCE_DATA cbi{ &cb_data, 0, 0 };
-    ComPtr<ID3D11Buffer> cb;
-    dev->CreateBuffer(&cbd, &cbi, &cb);
+    depthxr::test::ShaderScene scene;
+    scene.width = W;
+    scene.height = H;
+    scene.color = std::move(color_data);
+    scene.depth = std::move(depth_data);
+    scene.settings.separation = 1.10f;
+    scene.settings.convergence = 0.16f;
+    scene.settings.max_disparity_pct = 3.0f;
+    scene.settings.depth_far = 22.0f;
+    scene.settings.hud_depth_threshold = 0.002f;
+    scene.settings.depth_convention = static_cast<int32_t>(depthxr::DepthConvention::ReversedZ);
 
-    D3D11_SAMPLER_DESC sd{};
-    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-    ComPtr<ID3D11SamplerState> samp;
-    dev->CreateSamplerState(&sd, &samp);
-
-    ID3D11Buffer* cbs[1] = { cb.Get() };
-    ID3D11SamplerState* samps[1] = { samp.Get() };
-    ID3D11ShaderResourceView* null_srvs[5] = {};
-    ID3D11UnorderedAccessView* null_uavs[2] = {};
-    ctx->CSSetConstantBuffers(0, 1, cbs);
-    ctx->CSSetSamplers(0, 1, samps);
-
-    ID3D11ShaderResourceView* s1[2] = { depth_srv.Get(), color_srv.Get() };
-    ID3D11UnorderedAccessView* u1[1] = { prep_uav.Get() };
-    ctx->CSSetShader(cs_prep.Get(), nullptr, 0);
-    ctx->CSSetShaderResources(0, 2, s1);
-    ctx->CSSetUnorderedAccessViews(0, 1, u1, nullptr);
-    ctx->Dispatch(W / 8, H / 8, 1);
-    ctx->CSSetUnorderedAccessViews(0, 1, null_uavs, nullptr);
-    ctx->CSSetShaderResources(0, 2, null_srvs);
-
-    ID3D11ShaderResourceView* s2[2] = { color_srv.Get(), prep_srv.Get() };
-    ID3D11UnorderedAccessView* u2[2] = { raw_l_uav.Get(), raw_r_uav.Get() };
-    ctx->CSSetShader(cs_synth.Get(), nullptr, 0);
-    ctx->CSSetShaderResources(0, 2, s2);
-    ctx->CSSetUnorderedAccessViews(0, 2, u2, nullptr);
-    ctx->Dispatch((W + 63u) / 64u, H, 1);
-    ctx->CSSetUnorderedAccessViews(0, 2, null_uavs, nullptr);
-    ctx->CSSetShaderResources(0, 2, null_srvs);
-
-    ID3D11ShaderResourceView* s3[5] = { raw_l_srv.Get(), raw_r_srv.Get(), prep_srv.Get(), raw_l_srv.Get(), raw_r_srv.Get() };
-    ID3D11UnorderedAccessView* u3[2] = { out_l_uav.Get(), out_r_uav.Get() };
-    ctx->CSSetShader(cs_inpaint.Get(), nullptr, 0);
-    ctx->CSSetShaderResources(0, 5, s3);
-    ctx->CSSetUnorderedAccessViews(0, 2, u3, nullptr);
-    ctx->Dispatch(W / 8, H / 8, 1);
-    ctx->CSSetUnorderedAccessViews(0, 2, null_uavs, nullptr);
-
-    auto read_eye = [&](ID3D11Texture2D* tex) {
-        D3D11_TEXTURE2D_DESC st_d{};
-        tex->GetDesc(&st_d);
-        st_d.Usage = D3D11_USAGE_STAGING; st_d.BindFlags = 0; st_d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        ComPtr<ID3D11Texture2D> st;
-        dev->CreateTexture2D(&st_d, nullptr, &st);
-        ctx->CopyResource(st.Get(), tex);
-        D3D11_MAPPED_SUBRESOURCE m{};
-        std::vector<uint32_t> px(W * H);
-        if (SUCCEEDED(ctx->Map(st.Get(), 0, D3D11_MAP_READ, 0, &m))) {
-            for (uint32_t y = 0; y < H; ++y) {
-                std::memcpy(&px[y * W], static_cast<const uint8_t*>(m.pData) + y * m.RowPitch, W * 4);
-            }
-            ctx->Unmap(st.Get(), 0);
-        }
-        return px;
-    };
-    const auto left_px = read_eye(out_l.Get());
-    const auto right_px = read_eye(out_r.Get());
+    const depthxr::test::ShaderFrame frame = rig.render(scene);
+    const auto& left_px = frame.left;
+    const auto& right_px = frame.right;
 
     auto pixel_luma = [](uint32_t p) -> float {
         const float r = static_cast<float>(p & 0xFF);
@@ -807,7 +572,7 @@ void test_hlsl_furry_bloom_ghosting_elimination() {
         "Multi-layer cloth hem fills strictly from midground surface behind it without teleporting far sky");
 }
 
-void test_auto_depth_aligner_and_lens_distortion() {
+void test_auto_depth_aligner_and_lens_distortion(depthxr::test::StereoShaderRig& rig) {
     constexpr uint32_t W = depthxr::DepthAligner::kGridWidth;
     constexpr uint32_t H = depthxr::DepthAligner::kGridHeight;
     const float aspect = static_cast<float>(W) / static_cast<float>(H);
@@ -977,105 +742,35 @@ void test_auto_depth_aligner_and_lens_distortion() {
             "Auto DepthAligner resists HUD edge noise and unphysical negative-k1 drift on sparse scenes");
     }
 
-    {
-        ComPtr<ID3D11Device> dev;
-        ComPtr<ID3D11DeviceContext> ctx;
-        const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-        if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2, D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
-            ComPtr<ID3DBlob> blob, err;
-            const bool compiled = SUCCEEDED(D3DCompile(
-                depthxr::kStereoDibrHlslSource, std::strlen(depthxr::kStereoDibrHlslSource),
-                "stereo_dibr.hlsl", nullptr, nullptr, "CS_DownsampleAlign", "cs_5_0",
-                D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err));
-            ComPtr<ID3D11ComputeShader> cs_align;
-            if (compiled) dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &cs_align);
+    if (rig.ready()) {
+        auto lin_to_std_z = [](float lin) -> float {
+            const float n = 0.1f, f = 100.0f;
+            const float ez = n + lin * (f - n);
+            return (f * (ez - n)) / (ez * (f - n));
+        };
+        const float z_char = lin_to_std_z(0.010f);
+        const float z_sand = lin_to_std_z(0.025f);
 
-            auto lin_to_std_z = [](float lin) -> float {
-                const float n = 0.1f, f = 100.0f;
-                const float ez = n + lin * (f - n);
-                return (f * (ez - n)) / (ez * (f - n));
-            };
-            const float z_char = lin_to_std_z(0.010f);
-            const float z_sand = lin_to_std_z(0.025f);
-
-            std::vector<uint32_t> col_data(W * H, 0xFF80A0C0u);
-            std::vector<float> dep_data(W * H, z_sand);
-            for (uint32_t y = 60; y < 120; ++y) {
-                for (uint32_t x = 130; x < 190; ++x) {
-                    dep_data[y * W + x] = z_char;
-                }
+        depthxr::test::ShaderScene scene;
+        scene.width = W;
+        scene.height = H;
+        scene.color.assign(W * H, 0xFF80A0C0u);
+        scene.depth.assign(W * H, z_sand);
+        for (uint32_t y = 60; y < 120; ++y) {
+            for (uint32_t x = 130; x < 190; ++x) {
+                scene.depth[y * W + x] = z_char;
             }
-
-            D3D11_TEXTURE2D_DESC cd{ W, H, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
-            D3D11_TEXTURE2D_DESC dd{ W, H, 1, 1, DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
-            D3D11_TEXTURE2D_DESC od{ W, H, 1, 1, DXGI_FORMAT_R8G8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, 0 };
-            D3D11_TEXTURE2D_DESC sd{ W, H, 1, 1, DXGI_FORMAT_R8G8_UNORM, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0 };
-            D3D11_SUBRESOURCE_DATA cinit{ col_data.data(), W * 4, 0 };
-            D3D11_SUBRESOURCE_DATA dinit{ dep_data.data(), W * 4, 0 };
-            ComPtr<ID3D11Texture2D> ctex, dtex, otex, stex;
-            ComPtr<ID3D11ShaderResourceView> csrv, dsrv;
-            ComPtr<ID3D11UnorderedAccessView> ouav;
-            dev->CreateTexture2D(&cd, &cinit, &ctex);
-            dev->CreateTexture2D(&dd, &dinit, &dtex);
-            dev->CreateTexture2D(&od, nullptr, &otex);
-            dev->CreateTexture2D(&sd, nullptr, &stex);
-            dev->CreateShaderResourceView(ctex.Get(), nullptr, &csrv);
-            dev->CreateShaderResourceView(dtex.Get(), nullptr, &dsrv);
-            dev->CreateUnorderedAccessView(otex.Get(), nullptr, &ouav);
-
-            struct CB {
-                uint32_t cs[2]; uint32_t ds[2]; uint32_t os[2];
-                float sep, conv, max_pct, near_p, far_p, inp, temp, edge_th, hud_th, hud_off;
-                float hx, hy, mps; int32_t dil;
-                uint32_t revz, logd, flipy, hudp, valid, hist, prev, fidx;
-                float vp_ox, vp_oy, vp_sx, vp_sy;
-                float al_sx, al_sy, al_ox, al_oy;
-                float lens_k1, pad0, pad1, pad2;
-            } cb_data = {
-                {W, H}, {W, H}, {W, H},
-                2.0f, 0.35f, 3.0f, 0.1f, 100.0f, 0.95f, 0.0f, 0.08f, 0.0025f, 0.0f,
-                0.0f, 0.0f, 0.0f, 2,
-                0u, 0u, 0u, 1u, 1u, 0u, 0u, 1u,
-                0.0f, 0.0f, 1.0f, 1.0f,
-                1.0f, 1.0f, 0.0f, 0.0f,
-                0.0f, 0.0f, 0.0f, 0.0f
-            };
-            D3D11_BUFFER_DESC cbd{ sizeof(CB), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
-            D3D11_SUBRESOURCE_DATA cbinit{ &cb_data, 0, 0 };
-            ComPtr<ID3D11Buffer> cb;
-            dev->CreateBuffer(&cbd, &cbinit, &cb);
-            D3D11_SAMPLER_DESC smpd{};
-            smpd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-            smpd.AddressU = smpd.AddressV = smpd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-            ComPtr<ID3D11SamplerState> samp;
-            dev->CreateSamplerState(&smpd, &samp);
-
-            ID3D11Buffer* cbs[1] = { cb.Get() };
-            ID3D11SamplerState* samps[1] = { samp.Get() };
-            ID3D11ShaderResourceView* srvs[2] = { dsrv.Get(), csrv.Get() };
-            ID3D11UnorderedAccessView* uavs[1] = { ouav.Get() };
-            ctx->CSSetConstantBuffers(0, 1, cbs);
-            ctx->CSSetSamplers(0, 1, samps);
-            ctx->CSSetShader(cs_align.Get(), nullptr, 0);
-            ctx->CSSetShaderResources(0, 2, srvs);
-            ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
-            ctx->Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1);
-            ctx->CopyResource(stex.Get(), otex.Get());
-
-            D3D11_MAPPED_SUBRESOURCE map{};
-            int g_char = 0, g_sand = 0;
-            if (SUCCEEDED(ctx->Map(stex.Get(), 0, D3D11_MAP_READ, 0, &map))) {
-                const auto* base = static_cast<const uint8_t*>(map.pData);
-                g_char = base[90 * map.RowPitch + 160 * 2 + 1];
-                g_sand = base[90 * map.RowPitch + 40 * 2 + 1];
-                ctx->Unmap(stex.Get(), 0);
-            }
-            const int delta = g_char - g_sand;
-            std::printf("  CS_DownsampleAlign foreground contrast: char=%d/255 sand=%d/255 delta=%d/255\n",
-                g_char, g_sand, delta);
-            EXPECT_TRUE(delta >= 20,
-                "CS_DownsampleAlign disparity-space encoding preserves >=20/255 contrast for foreground characters");
         }
+        scene.settings.depth_convention = static_cast<int32_t>(depthxr::DepthConvention::StandardZ);
+
+        const auto grid = rig.downsample_for_aligner(scene);
+        const int g_char = grid[90 * W + 160][1];
+        const int g_sand = grid[90 * W + 40][1];
+        const int delta = g_char - g_sand;
+        std::printf("  CS_DownsampleAlign foreground contrast: char=%d/255 sand=%d/255 delta=%d/255\n",
+            g_char, g_sand, delta);
+        EXPECT_TRUE(delta >= 20,
+            "CS_DownsampleAlign disparity-space encoding preserves >=20/255 contrast for foreground characters");
     }
 }
 
@@ -1087,9 +782,13 @@ int main() {
     test_profile_store();
     test_headset_profile_and_extensibility();
     test_d3d11_and_d3d12_zero_copy_gpu_interop();
-    test_hlsl_dibr_stereo_compute_pipeline();
-    test_hlsl_furry_bloom_ghosting_elimination();
-    test_auto_depth_aligner_and_lens_distortion();
+    depthxr::test::StereoShaderRig rig;
+    EXPECT_TRUE(rig.ready(), "The stereo compute shaders compile on a Direct3D 11 device");
+    if (rig.ready()) {
+        test_hlsl_dibr_stereo_compute_pipeline(rig);
+        test_hlsl_furry_bloom_ghosting_elimination(rig);
+    }
+    test_auto_depth_aligner_and_lens_distortion(rig);
 
     if (g_failures == 0) {
         std::printf("=== ALL TESTS PASSED! ===\n");

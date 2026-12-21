@@ -84,24 +84,25 @@ inline bool engine_start_failed(const char* api_tag, const char* reason) {
     return false;
 }
 
+// Compiles one compute pass of stereo_dibr.hlsl. When it fails, `out_errors` holds the compiler's
+// messages if it gave any.
+inline HRESULT compile_stereo_pass(
+    const char* entry,
+    Microsoft::WRL::ComPtr<ID3DBlob>& out_blob,
+    Microsoft::WRL::ComPtr<ID3DBlob>& out_errors)
+{
+    return D3DCompile(
+        kStereoDibrHlslSource, std::strlen(kStereoDibrHlslSource), "stereo_dibr.hlsl",
+        nullptr, nullptr, entry, "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &out_blob, &out_errors);
+}
+
 inline bool compile_stereo_cs(
     const char* api_tag,
     const char* entry,
     Microsoft::WRL::ComPtr<ID3DBlob>& out_blob)
 {
     Microsoft::WRL::ComPtr<ID3DBlob> errors;
-    const HRESULT hr = D3DCompile(
-        kStereoDibrHlslSource,
-        std::strlen(kStereoDibrHlslSource),
-        "stereo_dibr.hlsl",
-        nullptr,
-        nullptr,
-        entry,
-        "cs_5_0",
-        D3DCOMPILE_OPTIMIZATION_LEVEL3,
-        0,
-        &out_blob,
-        &errors);
+    const HRESULT hr = compile_stereo_pass(entry, out_blob, errors);
     if (FAILED(hr)) {
         char hr_text[32] = {};
         std::snprintf(hr_text, sizeof(hr_text), "HRESULT 0x%08lX", static_cast<unsigned long>(hr));

@@ -10,6 +10,7 @@ add_dependencies(depthxr_tests DepthXR_Addon)
 target_include_directories(depthxr_tests PRIVATE
     "${GEN_DIR}"
     "${CMAKE_SOURCE_DIR}/addon/src"
+    "${CMAKE_SOURCE_DIR}/third_party/reshade/include"
 )
 
 target_link_libraries(depthxr_tests PRIVATE
