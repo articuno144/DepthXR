@@ -8,6 +8,7 @@ a 2x2 visual verification contact sheet (Left | Right / Anaglyph | Disparity Map
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -15,7 +16,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 
-def analyze_stereo_pair(left_path: Path, right_path: Path, sheet_out: Path) -> dict:
+def analyze_stereo_pair(left_path: Path, right_path: Path, sheet_out: Path, max_disparity_pct: float) -> dict:
     img_l = Image.open(left_path).convert("RGB")
     img_r = Image.open(right_path).convert("RGB")
     assert img_l.size == img_r.size, f"Eye size mismatch: {img_l.size} vs {img_r.size}"
@@ -36,7 +37,8 @@ def analyze_stereo_pair(left_path: Path, right_path: Path, sheet_out: Path) -> d
 
     # Measure patch-wise horizontal stereo disparity (in pixels) via normalized cross-correlation
     # across a grid of patches over the central 80% of the frame (avoiding screen edges).
-    max_shift = max(8, min(48, w // 32))
+    # Each eye moves a pixel by up to max_disparity_pct of the width, in opposite directions.
+    max_shift = max(8, math.ceil(w * max_disparity_pct / 50.0) + 2)
     patch_shifts = []
     patch_corrs = []
     grid_rows, grid_cols = 4, 6
@@ -150,6 +152,7 @@ def analyze_stereo_pair(left_path: Path, right_path: Path, sheet_out: Path) -> d
         "std_luma_left": round(std_luma_l, 2),
         "mean_eye_diff_rgb": round(mean_eye_diff, 3),
         "p95_eye_diff_rgb": round(p95_eye_diff, 3),
+        "search_range_px": max_shift,
         "matched_patches": len(patch_shifts),
         "min_shift_px": round(min_shift, 2),
         "max_shift_px": round(max_s, 2),
@@ -164,6 +167,9 @@ def main():
     parser = argparse.ArgumentParser(description="Analyze DepthXR OpenXR stereo frame dumps")
     parser.add_argument("dump_dir", type=Path, help="Directory containing openxr_loopback_report.json & PNG dumps")
     parser.add_argument("--game-name", required=True, help="Game label for report & contact sheet")
+    parser.add_argument("--max-disparity-pct", type=float, default=2.0,
+                        help="max_disparity_pct of the game's DepthXR profile (default 2.0); "
+                             "it sets how far apart the two eyes are searched for a match")
     args = parser.parse_args()
 
     rep_path = args.dump_dir / "openxr_loopback_report.json"
@@ -182,27 +188,34 @@ def main():
     best_metrics = None
     best_score = -1.0
     best_entry = None
+    verified_pairs = 0
     for entry in captured:
         lp = args.dump_dir / entry["left_png"]
         rp = args.dump_dir / entry["right_png"]
         if not lp.exists() or not rp.exists():
             continue
         tmp_sheet = args.dump_dir / f"_tmp_{safe_name}.png"
-        m = analyze_stereo_pair(lp, rp, tmp_sheet)
+        m = analyze_stereo_pair(lp, rp, tmp_sheet, args.max_disparity_pct)
+        verified_pairs += 1 if m["stereo_verified"] else 0
         score = (1000.0 if m["stereo_verified"] else 0.0) + m["disparity_span_px"] * 10.0 + m["mean_eye_diff_rgb"] * 5.0 + (entry.get("frame", 0) * 0.001)
         if score > best_score:
             best_score = score
             best_metrics = m
             best_entry = entry
 
-    assert best_metrics is not None and best_entry is not None
+    if best_metrics is None or best_entry is None:
+        print(f"[FAIL] The report lists {len(captured)} stereo pairs, but none of their PNG files is in {args.dump_dir}",
+              file=sys.stderr)
+        sys.exit(2)
     sheet_p = args.dump_dir / f"{safe_name}_verification_sheet.png"
-    metrics = analyze_stereo_pair(args.dump_dir / best_entry["left_png"], args.dump_dir / best_entry["right_png"], sheet_p)
+    metrics = analyze_stereo_pair(args.dump_dir / best_entry["left_png"], args.dump_dir / best_entry["right_png"],
+                                  sheet_p, args.max_disparity_pct)
     tmp_p = args.dump_dir / f"_tmp_{safe_name}.png"
     if tmp_p.exists():
         tmp_p.unlink()
     metrics["selected_frame"] = best_entry.get("frame", 0)
     metrics["total_captured_pairs"] = len(captured)
+    metrics["verified_pairs"] = verified_pairs
     metrics["game"] = args.game_name
     metrics["openxr_frames_ended"] = rep.get("frames_ended", 0)
     metrics["openxr_cylinder_frames"] = rep.get("stereo_cylinder_frames", 0)
