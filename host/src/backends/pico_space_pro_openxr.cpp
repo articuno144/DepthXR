@@ -535,6 +535,7 @@ bool PicoSpaceProOpenXRBackend::initialize(
     session_state_ = XR_SESSION_STATE_IDLE;
     session_running_ = false;
     session_lost_ = false;
+    exit_requested_ = false;
     session_lost_reason_.clear();
     recenter_origin_[0] = 0.0f;
     recenter_origin_[1] = 1.35f;
@@ -647,6 +648,7 @@ void PicoSpaceProOpenXRBackend::poll_xr_events() {
             mark_session_lost("OpenXR session loss pending");
             return;
         } else if (session_state_ == XR_SESSION_STATE_EXITING) {
+            exit_requested_ = true;
             mark_session_lost("OpenXR runtime ended the session (EXITING)");
             return;
         }
@@ -908,6 +910,7 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
     if (session_lost_) {
         out_telemetry.connected = false;
         out_telemetry.session_active = false;
+        out_telemetry.reconnect_only_on_request = exit_requested_;
         out_telemetry.status_message = session_lost_reason_;
         return false;
     }
@@ -1200,6 +1203,7 @@ void PicoSpaceProOpenXRBackend::shutdown() {
     }
     session_state_ = XR_SESSION_STATE_UNKNOWN;
     session_lost_ = false;
+    exit_requested_ = false;
     session_lost_reason_.clear();
     xr_system_id_ = XR_NULL_SYSTEM_ID;
     d3d11_device_ = nullptr;

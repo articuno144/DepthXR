@@ -157,7 +157,7 @@ set_tests_properties(depthxr_host_eye_image_headset_refused PROPERTIES
 )
 
 # 5. One case per scripted mock failure, each looking for the line the host prints for it. The
-# host retries a failure it cannot recover from, so every case ends at its own --timeout-sec.
+# host keeps running after every one of them, so each case ends at its own --timeout-sec.
 function(depthxr_add_mock_failure_test name mock_switch expected_line)
     add_test(NAME ${name}
         COMMAND "$<TARGET_FILE:DepthXRHost>"
@@ -182,11 +182,17 @@ depthxr_add_mock_failure_test(depthxr_host_mock_no_cylinder
 depthxr_add_mock_failure_test(depthxr_host_mock_foreign_luid
     "DEPTHXR_MOCK_FOREIGN_LUID=1" "Headset runtime requires GPU")
 depthxr_add_mock_failure_test(depthxr_host_mock_session_loss
-    "DEPTHXR_MOCK_LOSE_SESSION_AFTER=20" "OpenXR session loss pending")
+    "DEPTHXR_MOCK_LOSE_SESSION_AFTER=20" "OpenXR session loss pending.*Backend '[^']*' initialized")
 depthxr_add_mock_failure_test(depthxr_host_mock_instance_loss
-    "DEPTHXR_MOCK_LOSE_INSTANCE_AFTER=20" "OpenXR instance loss pending")
+    "DEPTHXR_MOCK_LOSE_INSTANCE_AFTER=20" "OpenXR instance loss pending.*Backend '[^']*' initialized")
 depthxr_add_mock_failure_test(depthxr_host_mock_runtime_exit
-    "DEPTHXR_MOCK_EXIT_AFTER=20" "runtime ended the session")
+    "DEPTHXR_MOCK_EXIT_AFTER=20" "Waiting for Return-to-3D")
+
+# A lost session or instance may be created again, and the two loss cases pass only once the
+# host has done that. EXITING is the user leaving from inside the headset, and OpenXR asks an
+# application not to start again by itself after it.
+set_tests_properties(depthxr_host_mock_runtime_exit PROPERTIES
+    FAIL_REGULAR_EXPRESSION "runtime ended the session.*Backend '[^']*' initialized")
 
 # Every case above starts a host, and only one host at a time may hold the single-instance
 # mutex, so a parallel ctest has to run them one after another.

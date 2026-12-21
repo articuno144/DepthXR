@@ -74,6 +74,7 @@ private:
     XrSessionState session_state_ = XR_SESSION_STATE_UNKNOWN;
     bool session_running_ = false;
     bool session_lost_ = false;
+    bool exit_requested_ = false;
     std::string session_lost_reason_;
     std::string swapchain_error_;
     bool flip_shader_failed_ = false;

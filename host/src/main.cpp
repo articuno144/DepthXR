@@ -461,6 +461,12 @@ int main(int argc, char** argv) {
     bool ever_saw_game = false;
     bool logged_live_banner = false;
     bool logged_standby = false;
+    // Set when the player left 3D from inside the headset. The host then stays out until it is
+    // asked back or another game starts.
+    bool waiting_for_return_request = false;
+    bool producer_was_alive = false;
+    const std::string return_hint = std::string("Left 3D from the headset. Press F12 in the game") +
+        (global_hotkey_ok ? " or Ctrl+Alt+V" : "") + " to return.";
     int consecutive_init_failures = 0;
     uint64_t submitted_xr_frames = 0;
     uint64_t submitted_frames = 0;
@@ -470,7 +476,6 @@ int main(int argc, char** argv) {
     auto last_log_tp = start_tp;
     std::optional<std::chrono::steady_clock::time_point> last_retry_tp;
     auto last_frame_tp = start_tp;
-    auto last_standby_hb_tp = start_tp - std::chrono::seconds(1);
 
     float live_width_delta_m = 0.0f;
     float live_height_delta_m = 0.0f;
@@ -570,8 +575,13 @@ int main(int argc, char** argv) {
             }
             last_retry_tp.reset();
             consecutive_init_failures = 0;
+            waiting_for_return_request = false;
         }
         const bool producer_alive = has_frame || consumer.is_producer_alive();
+        if (producer_alive && !producer_was_alive) {
+            waiting_for_return_request = false;
+        }
+        producer_was_alive = producer_alive;
         if (has_frame) {
             ever_saw_game = true;
             last_frame_tp = now_tp;
@@ -585,29 +595,21 @@ int main(int argc, char** argv) {
                     backend->shutdown();
                     backend_initialized = false;
                     logged_live_banner = false;
-                    depthxr::HeadsetTelemetry idle_t{};
-                    idle_t.connected = false;
-                    idle_t.status_message = "Standby - headset free";
-                    consumer.publish_host_telemetry(backend->display_name(), idle_t);
                     std::printf("[DepthXRHost] %s -> released VR headset (back to PICO desktop/passthrough).\n",
                         producer_alive ? "Stereo paused" : "Game closed");
                     std::fflush(stdout);
                 }
             }
 
-            if (!backend_initialized) {
-                if (std::chrono::duration<double>(now_tp - last_standby_hb_tp).count() >= 0.25) {
-                    last_standby_hb_tp = now_tp;
-                    depthxr::HeadsetTelemetry standby_t{};
-                    standby_t.connected = false;
-                    standby_t.status_message = "Standby - launch any DepthXR game to enter 3D automatically";
-                    consumer.publish_host_telemetry(backend->display_name(), standby_t);
-                }
-                if (!logged_standby) {
-                    logged_standby = true;
-                    std::printf("[DepthXRHost] Standby (headset free, no black screen). Waiting for a DepthXR game...\n");
-                    std::fflush(stdout);
-                }
+            if (!backend_initialized && !logged_standby) {
+                logged_standby = true;
+                depthxr::HeadsetTelemetry standby_t{};
+                standby_t.status_message = waiting_for_return_request
+                    ? return_hint
+                    : "Standby - launch any DepthXR game to enter 3D automatically";
+                consumer.publish_host_telemetry(backend->display_name(), standby_t);
+                std::printf("[DepthXRHost] Standby (headset free, no black screen). Waiting for a DepthXR game...\n");
+                std::fflush(stdout);
             }
         }
 
@@ -632,7 +634,7 @@ int main(int argc, char** argv) {
             logged_live_banner = false;
         }
 
-        if (!backend_initialized) {
+        if (!backend_initialized && !waiting_for_return_request) {
             if (has_frame || (eager_session && consumer.ensure_default_device())) {
                 const double retry_gap_sec = std::min(30.0,
                     1.5 * static_cast<double>(1 << std::min(consecutive_init_failures, 5)));
@@ -751,13 +753,19 @@ int main(int argc, char** argv) {
                 }
             } else {
                 last_retry_tp = now_tp;
+                waiting_for_return_request = telemetry.reconnect_only_on_request;
                 depthxr::HeadsetTelemetry failed_t{};
-                failed_t.connected = false;
-                failed_t.status_message = telemetry.status_message;
+                failed_t.status_message = waiting_for_return_request ? return_hint : telemetry.status_message;
                 consumer.publish_host_telemetry(backend->display_name(), failed_t);
-                std::fprintf(stderr, "[DepthXRHost] submit_stereo_frame failed (%s) -> resetting backend.\n",
-                    telemetry.status_message.c_str());
-                std::fflush(stderr);
+                if (waiting_for_return_request) {
+                    std::printf("[DepthXRHost] %s -> headset released. Waiting for Return-to-3D (F12 in the game%s, or [C] here).\n",
+                        telemetry.status_message.c_str(), global_hotkey_ok ? ", Ctrl+Alt+V" : "");
+                    std::fflush(stdout);
+                } else {
+                    std::fprintf(stderr, "[DepthXRHost] submit_stereo_frame failed (%s) -> resetting backend.\n",
+                        telemetry.status_message.c_str());
+                    std::fflush(stderr);
+                }
                 backend->shutdown();
                 backend_initialized = false;
                 logged_live_banner = false;
