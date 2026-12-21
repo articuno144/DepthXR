@@ -712,7 +712,7 @@ int main(int argc, char** argv) {
                     effective_flip_y = telemetry.effective_flip_y;
                     submitted_xr_frames += 1;
                 }
-                if (is_new_game_frame && telemetry.session_active) {
+                if (is_new_game_frame && telemetry.presented_game_image) {
                     last_seen_frame_idx = frame.frame_index;
                     submitted_frames += 1;
                     if (game.has_valid_depth) {

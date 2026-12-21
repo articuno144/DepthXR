@@ -1161,6 +1161,7 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
         out_telemetry.status_message = "xrEndFrame failed: " + xr_result_str(xr_instance_, end_r);
         return false;
     }
+    out_telemetry.presented_game_image = !layers.empty();
 
     const auto now_tp = std::chrono::steady_clock::now();
     const float dt = std::chrono::duration<float, std::milli>(now_tp - last_submit_tp_).count();

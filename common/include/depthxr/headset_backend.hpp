@@ -41,6 +41,8 @@ struct StereoFrameInput {
 struct HeadsetTelemetry {
     bool connected = false;
     bool session_active = false;
+    // True only when this submit put the game's own image in front of the eyes.
+    bool presented_game_image = false;
     float head_offset_m[3] = {0.0f, 0.0f, 0.0f};
     float head_quat[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     float measured_ipd_mm = 63.0f;

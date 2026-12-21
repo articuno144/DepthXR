@@ -155,6 +155,7 @@ bool DesktopPreviewBackend::submit_stereo_frame(
     out_telemetry = {};
     out_telemetry.connected = true;
     out_telemetry.session_active = true;
+    out_telemetry.presented_game_image = has_eyes;
     out_telemetry.display_refresh_hz = 90.0f;
     out_telemetry.frame_time_ms = dt;
     out_telemetry.runtime_name = "DepthXR Diagnostic Sink";
