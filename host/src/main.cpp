@@ -757,7 +757,7 @@ int main(int argc, char** argv) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 }
             } else {
-                consecutive_init_failures += 1;
+                last_retry_tp = now_tp;
                 depthxr::HeadsetTelemetry failed_t{};
                 failed_t.connected = false;
                 failed_t.status_message = telemetry.status_message;
