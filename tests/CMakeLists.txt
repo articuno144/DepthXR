@@ -123,8 +123,8 @@ set_tests_properties(depthxr_host_eye_image PROPERTIES
 )
 
 # The same run with the Nth swapchain image wait failed, which leaves that image acquired. The
-# host has to give the swapchains back and build new ones, so the mock must see no call out of
-# order for the rest of the run.
+# host has to give the swapchains back and build new ones without losing the session, so the
+# mock must see no call out of order and no layer on a swapchain that is gone.
 add_test(NAME depthxr_host_eye_image_wait_failure
     COMMAND depthxr_host_eye_image_test
         "$<TARGET_FILE:DepthXRHost>"
@@ -135,7 +135,7 @@ set_tests_properties(depthxr_host_eye_image_wait_failure PROPERTIES
     LABELS gpu
     TIMEOUT 180
     ENVIRONMENT "DEPTHXR_MOCK_FAIL_WAIT_AFTER=5"
-    FAIL_REGULAR_EXPRESSION "called twice without a release"
+    FAIL_REGULAR_EXPRESSION "called twice without a release;swapchain does not exist;submit_stereo_frame failed"
     SKIP_REGULAR_EXPRESSION "Another DepthXR producer is already running;Another DepthXRHost instance is already running"
 )
 

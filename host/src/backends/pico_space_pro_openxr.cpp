@@ -1057,7 +1057,6 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
         ID3D11Texture2D* src_left = swap_eyes ? frame.right_texture : frame.left_texture;
         ID3D11Texture2D* src_right = swap_eyes ? frame.left_texture : frame.right_texture;
 
-        bool ready_to_present = swapchains_populated_;
         if (!swapchains_populated_ ||
             frame.frame_index != last_copied_frame_idx_ ||
             flip_x != last_copied_flip_x_ ||
@@ -1074,10 +1073,10 @@ bool PicoSpaceProOpenXRBackend::submit_stereo_frame(
                 last_copied_flip_y_ = flip_y;
                 last_copied_swap_eyes_ = swap_eyes;
                 swapchains_populated_ = true;
-                ready_to_present = true;
             }
         }
-        if (ready_to_present)
+        // A failed copy keeps the last images on screen, unless it cost the swapchains themselves.
+        if (swapchains_populated_)
         {
             const float aspect = static_cast<float>(frame.width) / std::max<float>(static_cast<float>(frame.height), 1.0f);
             const float screen_w = std::clamp(frame.screen.width_m, 0.8f, 6.0f);

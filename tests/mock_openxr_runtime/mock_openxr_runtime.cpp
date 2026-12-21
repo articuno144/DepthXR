@@ -736,10 +736,16 @@ XrResult XRAPI_CALL mock_xrEndFrame(XrSession, const XrFrameEndInfo* fei) {
             layer_kind = "XrCompositionLayerQuad";
             layer_width_m = quad->size.width;
             layer_height_m = quad->size.height;
+        } else {
+            return XR_ERROR_LAYER_INVALID;
         }
 
         auto it = g_mock.swapchains.find(reinterpret_cast<uintptr_t>(sc_h));
-        if (it != g_mock.swapchains.end() && !it->second.images.empty()) {
+        if (it == g_mock.swapchains.end()) {
+            std::fprintf(stderr, "[MockOpenXR] xrEndFrame got a layer whose swapchain does not exist\n");
+            return XR_ERROR_HANDLE_INVALID;
+        }
+        if (!it->second.images.empty()) {
             ID3D11Texture2D* tex = it->second.images[it->second.last_released_index].Get();
             if (vis == XR_EYE_VISIBILITY_LEFT) left_tex = tex;
             if (vis == XR_EYE_VISIBILITY_RIGHT) right_tex = tex;
