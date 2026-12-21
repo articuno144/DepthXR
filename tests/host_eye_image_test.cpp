@@ -177,6 +177,15 @@ int main(int argc, char** argv) {
     const std::string manifest = argv[2];
     const std::filesystem::path dump_dir = argv[3];
 
+    // A host that is already running would take the frames published below for a game and put
+    // them on its headset.
+    HANDLE running_host = OpenMutexW(SYNCHRONIZE, FALSE, kHostSingleInstanceMutexName);
+    if (running_host != nullptr || GetLastError() == ERROR_ACCESS_DENIED) {
+        if (running_host != nullptr) CloseHandle(running_host);
+        std::printf("Another DepthXRHost instance is already running, nothing to test against.\n");
+        return 0;
+    }
+
     std::error_code ec;
     std::filesystem::remove_all(dump_dir, ec);
     std::filesystem::create_directories(dump_dir, ec);
