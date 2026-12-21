@@ -115,7 +115,7 @@ public:
             return report;
         }
 
-        const float aspect = std::clamp(output_aspect, 0.5f, 4.0f);
+        const float aspect = std::max(output_aspect, 0.1f);
         const float inv_aspect = 1.0f / aspect;
         const float r2_corner = 1.0f + inv_aspect * inv_aspect;
         const float wf = static_cast<float>(width);
