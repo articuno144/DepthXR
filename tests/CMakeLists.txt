@@ -66,7 +66,7 @@ set_tests_properties(depthxr_host_mock_openxr_smoke PROPERTIES
     TIMEOUT 90
     ENVIRONMENT "XR_RUNTIME_JSON=$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json"
     PASS_REGULAR_EXPRESSION "Reached target frames"
-    SKIP_REGULAR_EXPRESSION "already running"
+    SKIP_REGULAR_EXPRESSION "Another DepthXRHost instance is already running"
 )
 
 # 4. End-to-end check that the host shows the eye images an add-on publishes. The test program
