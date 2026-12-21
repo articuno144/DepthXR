@@ -6,6 +6,7 @@
 
 #include <depthxr/win_sync.hpp>
 
+#include <algorithm>
 #include <cstdio>
 #include <iterator>
 #include <string>

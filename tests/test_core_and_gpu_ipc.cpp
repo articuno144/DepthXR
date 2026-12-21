@@ -37,30 +37,6 @@ int g_failures = 0;
         } \
     } while (0)
 
-void test_stereo_math() {
-    // Standard Z: raw 0 -> near (0), raw 1 -> far (1)
-    const float std_near = depthxr::linearize_depth(0.0f, false, false, 0.1f, 100.0f);
-    const float std_far  = depthxr::linearize_depth(1.0f, false, false, 0.1f, 100.0f);
-    EXPECT_TRUE(std_near < 0.01f && std_far > 0.99f, "Standard-Z depth linearization endpoints");
-
-    // Reversed Z: raw 1 -> near (0), raw 0 -> far (1)
-    const float rev_near = depthxr::linearize_depth(1.0f, true, false, 0.1f, 100.0f);
-    const float rev_far  = depthxr::linearize_depth(0.0f, true, false, 0.1f, 100.0f);
-    EXPECT_TRUE(rev_near < 0.01f && rev_far > 0.99f, "Reversed-Z depth linearization endpoints");
-
-    // Disparity monotonicity: foreground < 0 (crossed), at convergence == 0, background > 0 (uncrossed)
-    const float d_fg   = depthxr::compute_disparity_px(0.05f, 1920, 1.5f, 0.35f, 3.5f);
-    const float d_conv = depthxr::compute_disparity_px(0.35f, 1920, 1.5f, 0.35f, 3.5f);
-    const float d_bg   = depthxr::compute_disparity_px(0.95f, 1920, 1.5f, 0.35f, 3.5f);
-    EXPECT_TRUE(d_fg < -1.0f && std::abs(d_conv) < 0.05f && d_bg > 1.0f,
-        "Stereo disparity sign & zero-parallax convergence invariant");
-
-    // Comfort clamp
-    const float d_extreme = depthxr::compute_disparity_px(0.001f, 2000, 10.0f, 0.9f, 3.0f);
-    EXPECT_TRUE(std::abs(d_extreme) <= 2000.0f * 0.03f + 0.1f,
-        "Stereo disparity comfort clamp prevents eye strain");
-}
-
 void write_text_file(const std::filesystem::path& path, const std::string& text) {
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
     ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
@@ -572,6 +548,86 @@ void test_hlsl_furry_bloom_ghosting_elimination(depthxr::test::StereoShaderRig& 
         "Multi-layer cloth hem fills strictly from midground surface behind it without teleporting far sky");
 }
 
+using depthxr::test::ShaderFrame;
+using depthxr::test::ShaderScene;
+using depthxr::test::StereoShaderRig;
+
+uint32_t pack_rgb(int r, int g, int b) {
+    return 0xFF000000u | (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(r);
+}
+int red_of(uint32_t px) { return static_cast<int>(px & 0xFFu); }
+int green_of(uint32_t px) { return static_cast<int>((px >> 8) & 0xFFu); }
+int blue_of(uint32_t px) { return static_cast<int>((px >> 16) & 0xFFu); }
+
+// The raw depth a standard-Z projection with the default planes (near 0.1, far 100) stores for a
+// linear depth between 0 at the near plane and 1 at the far plane.
+float raw_depth_of(float lin) {
+    const float n = 0.1f, f = 100.0f;
+    const float eye_z = n + lin * (f - n);
+    return (f * (eye_z - n)) / (eye_z * (f - n));
+}
+
+// The parallax model the shader implements: the shift grows with the difference of the inverse
+// depths of the pixel and of the convergence plane.
+float model_disparity_px(float lin, float convergence, float separation, float width) {
+    return (1.0f / (convergence + 0.08f) - 1.0f / (lin + 0.08f)) * 0.0055f * separation * width;
+}
+
+void test_shader_depth_and_disparity(StereoShaderRig& rig) {
+    constexpr uint32_t W = 256, H = 32;
+    // Three vertical bands, in front of, on and behind the default convergence plane of 0.35.
+    const float band_lin[3] = { 0.05f, 0.35f, 0.95f };
+    const uint32_t band_center_x[3] = { 42, 127, 212 };
+
+    auto make_scene = [&](bool reversed_z) {
+        ShaderScene scene;
+        scene.width = W;
+        scene.height = H;
+        scene.color.assign(W * H, pack_rgb(128, 128, 128));
+        scene.depth.resize(W * H);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const float raw = raw_depth_of(band_lin[x * 3 / W]);
+                scene.depth[y * W + x] = reversed_z ? 1.0f - raw : raw;
+            }
+        }
+        scene.settings.depth_convention = static_cast<int32_t>(
+            reversed_z ? depthxr::DepthConvention::ReversedZ : depthxr::DepthConvention::StandardZ);
+        scene.settings.separation = 1.0f;
+        scene.settings.max_disparity_pct = 6.0f;
+        return scene;
+    };
+    auto band = [&](const ShaderFrame& frame, int i) { return frame.prep[(H / 2) * W + band_center_x[i]]; };
+
+    const ShaderFrame standard = rig.render(make_scene(false));
+    const ShaderFrame reversed = rig.render(make_scene(true));
+    bool depth_ok = true;
+    bool disparity_ok = true;
+    for (int i = 0; i < 3; ++i) {
+        const float want_px = model_disparity_px(band_lin[i], 0.35f, 1.0f, static_cast<float>(W));
+        for (const ShaderFrame* frame : { &standard, &reversed }) {
+            depth_ok = depth_ok && std::fabs(band(*frame, i)[1] - band_lin[i]) < 0.01f;
+            disparity_ok = disparity_ok && std::fabs(band(*frame, i)[0] - want_px) < 0.05f;
+        }
+    }
+    std::printf("  Shader disparity at depth 0.05 / 0.35 / 0.95: %.3f / %.3f / %.3f px\n",
+        band(standard, 0)[0], band(standard, 1)[0], band(standard, 2)[0]);
+    EXPECT_TRUE(depth_ok, "Shader linearizes standard-Z and reversed-Z depth to the same linear depth");
+    EXPECT_TRUE(disparity_ok && band(standard, 0)[0] < -1.0f && band(standard, 2)[0] > 1.0f,
+        "Shader disparity is negative in front of the convergence plane, zero on it and positive behind it");
+
+    // With the strongest separation and the smallest limit both ends sit on the limit. The pop-out
+    // side is held to 60 % of it.
+    ShaderScene clamped = make_scene(false);
+    clamped.settings.separation = 4.0f;
+    clamped.settings.max_disparity_pct = 0.5f;
+    const ShaderFrame limited = rig.render(clamped);
+    const float limit_px = 0.005f * static_cast<float>(W);
+    EXPECT_TRUE(std::fabs(band(limited, 0)[0] + 0.6f * limit_px) < 0.01f &&
+                std::fabs(band(limited, 2)[0] - limit_px) < 0.01f,
+        "Shader holds the disparity to the max disparity setting");
+}
+
 void test_auto_depth_aligner_and_lens_distortion(depthxr::test::StereoShaderRig& rig) {
     constexpr uint32_t W = depthxr::DepthAligner::kGridWidth;
     constexpr uint32_t H = depthxr::DepthAligner::kGridHeight;
@@ -778,7 +834,6 @@ void test_auto_depth_aligner_and_lens_distortion(depthxr::test::StereoShaderRig&
 
 int main() {
     std::printf("=== Running DepthXR Core & GPU Interop Test Suite ===\n");
-    test_stereo_math();
     test_profile_store();
     test_headset_profile_and_extensibility();
     test_d3d11_and_d3d12_zero_copy_gpu_interop();
@@ -787,6 +842,7 @@ int main() {
     if (rig.ready()) {
         test_hlsl_dibr_stereo_compute_pipeline(rig);
         test_hlsl_furry_bloom_ghosting_elimination(rig);
+        test_shader_depth_and_disparity(rig);
     }
     test_auto_depth_aligner_and_lens_distortion(rig);
 

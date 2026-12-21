@@ -1,7 +1,5 @@
 #pragma once
 
-#include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <string>
 
@@ -162,54 +160,6 @@ inline void sanitize(StereoSettings& s) noexcept {
     s.xr_flip_x = to_flip_override(static_cast<int32_t>(s.xr_flip_x));
     s.xr_flip_y = to_flip_override(static_cast<int32_t>(s.xr_flip_y));
     s.desktop_preview_mode = limits::desktop_preview_mode.clamp(s.desktop_preview_mode);
-}
-
-inline float linearize_depth(
-    float raw_depth,
-    bool reversed_z,
-    bool logarithmic,
-    float z_near,
-    float z_far) noexcept
-{
-    float z = std::clamp(raw_depth, 0.0f, 1.0f);
-    if (reversed_z) {
-        z = 1.0f - z;
-    }
-
-    const float near_c = std::max(z_near, 1e-4f);
-    const float far_c = std::max(z_far, near_c + 1e-3f);
-
-    float linear_eye = 0.0f;
-    if (logarithmic) {
-        const float c = 1.0f;
-        const float denom = std::log2(c * far_c + 1.0f);
-        linear_eye = (std::exp2(z * denom) - 1.0f) / c;
-    } else {
-        const float denom = far_c - z * (far_c - near_c);
-        linear_eye = (near_c * far_c) / std::max(denom, 1e-6f);
-    }
-
-    const float normalized = (linear_eye - near_c) / std::max(far_c - near_c, 1e-6f);
-    return std::clamp(normalized, 0.0f, 1.0f);
-}
-
-inline float compute_disparity_px(
-    float linear_depth_01,
-    uint32_t viewport_width,
-    float separation,
-    float convergence,
-    float max_disparity_pct) noexcept
-{
-    const float d = std::clamp(linear_depth_01, 0.001f, 1.0f);
-    const float conv = std::clamp(convergence, 0.05f, 0.95f);
-
-    const float inv_d = 1.0f / (d + 0.08f);
-    const float inv_c = 1.0f / (conv + 0.08f);
-    const float raw_parallax = (inv_c - inv_d) * 0.0055f * separation;
-
-    const float max_pct = std::clamp(max_disparity_pct, 0.2f, 8.0f) * 0.01f;
-    const float clamped = std::clamp(raw_parallax, -max_pct * 0.60f, max_pct);
-    return clamped * static_cast<float>(viewport_width);
 }
 
 }
