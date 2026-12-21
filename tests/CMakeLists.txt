@@ -69,6 +69,25 @@ set_tests_properties(depthxr_host_mock_openxr_smoke PROPERTIES
     SKIP_REGULAR_EXPRESSION "Another DepthXRHost instance is already running"
 )
 
+# The same run in the one configuration the add-on ever launches.
+add_test(NAME depthxr_host_mock_openxr_addon_options
+    COMMAND "$<TARGET_FILE:DepthXRHost>"
+        --backend pico_space_pro
+        --floating-window
+        --minimized
+        --eager-session
+        --no-register
+        --exit-after-frames 200
+        --timeout-sec 30
+)
+set_tests_properties(depthxr_host_mock_openxr_addon_options PROPERTIES
+    LABELS gpu
+    TIMEOUT 90
+    ENVIRONMENT "XR_RUNTIME_JSON=$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json"
+    PASS_REGULAR_EXPRESSION "Reached target frames"
+    SKIP_REGULAR_EXPRESSION "Another DepthXRHost instance is already running"
+)
+
 # 4. End-to-end check that the host shows the eye images an add-on publishes. The test program
 # plays the add-on's part, creates shared D3D11 textures and a shared fence on the
 # high-performance adapter and starts the host itself, hence the gpu label.
