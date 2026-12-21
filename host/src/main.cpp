@@ -3,16 +3,15 @@
 #include "backends/pico_space_pro_openxr.hpp"
 
 #include <depthxr/headset_backend.hpp>
-#include <depthxr/win_sync.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <conio.h>
 #include <csignal>
 #include <cstdio>
-#include <cstring>
-#include <iostream>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <string>

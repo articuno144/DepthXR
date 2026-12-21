@@ -1,7 +1,6 @@
 #include "pico_space_pro_openxr.hpp"
 
 #include <depthxr/ipc_protocol.hpp>
-#include <depthxr/win_sync.hpp>
 
 #include <d3dcompiler.h>
 #include <tlhelp32.h>
@@ -275,7 +274,12 @@ bool PicoSpaceProOpenXRBackend::probe_runtime(std::string& out_details) const {
     }
 
     std::vector<XrExtensionProperties> exts(ext_count, { XR_TYPE_EXTENSION_PROPERTIES });
-    xrEnumerateInstanceExtensionProperties(nullptr, ext_count, &ext_count, exts.data());
+    const XrResult fill_r = xrEnumerateInstanceExtensionProperties(nullptr, ext_count, &ext_count, exts.data());
+    if (XR_FAILED(fill_r)) {
+        out_details = "OpenXR runtime configured (" + runtime_cfg + ") but failed to list its extensions (" +
+            xr_result_str(XR_NULL_HANDLE, fill_r) + ").";
+        return false;
+    }
 
     bool has_d3d11 = false;
     bool has_cyl = false;
@@ -327,7 +331,11 @@ bool PicoSpaceProOpenXRBackend::initialize(
         return false;
     }
     std::vector<XrExtensionProperties> avail_exts(ext_count, { XR_TYPE_EXTENSION_PROPERTIES });
-    xrEnumerateInstanceExtensionProperties(nullptr, ext_count, &ext_count, avail_exts.data());
+    r = xrEnumerateInstanceExtensionProperties(nullptr, ext_count, &ext_count, avail_exts.data());
+    if (XR_FAILED(r)) {
+        out_error = "Cannot list the OpenXR runtime's extensions (" + xr_result_str(XR_NULL_HANDLE, r) + ").";
+        return false;
+    }
 
     bool has_d3d11 = false;
     cylinder_supported_ = false;
@@ -683,7 +691,11 @@ bool PicoSpaceProOpenXRBackend::ensure_swapchains(uint32_t width, uint32_t heigh
             return false;
         }
         uint32_t img_count = 0;
-        xrEnumerateSwapchainImages(sc.handle, 0, &img_count, nullptr);
+        r = xrEnumerateSwapchainImages(sc.handle, 0, &img_count, nullptr);
+        if (XR_FAILED(r) || img_count == 0) {
+            out_error = "xrEnumerateSwapchainImages (count) failed: " + xr_result_str(xr_instance_, r);
+            return false;
+        }
         sc.images.assign(img_count, { XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR });
         r = xrEnumerateSwapchainImages(
             sc.handle,
@@ -707,6 +719,8 @@ bool PicoSpaceProOpenXRBackend::ensure_swapchains(uint32_t width, uint32_t heigh
 }
 
 void PicoSpaceProOpenXRBackend::destroy_swapchains() {
+    // Destroy results are dropped on purpose: the handles go away either way and the caller has
+    // nothing left to do about a failure here.
     if (left_sc_.handle != XR_NULL_HANDLE) {
         xrDestroySwapchain(left_sc_.handle);
         left_sc_.handle = XR_NULL_HANDLE;
@@ -723,8 +737,17 @@ void PicoSpaceProOpenXRBackend::destroy_swapchains() {
     swapchains_populated_ = false;
 }
 
+bool PicoSpaceProOpenXRBackend::flip_warning_ready() {
+    // These two warnings sit on the per-eye copy path, so without a gate they print twice a frame.
+    const auto now = std::chrono::steady_clock::now();
+    if (std::chrono::duration<double>(now - last_flip_warn_tp_).count() < 5.0) return false;
+    last_flip_warn_tp_ = now;
+    return true;
+}
+
 bool PicoSpaceProOpenXRBackend::ensure_flip_resources(uint32_t width, uint32_t height, DXGI_FORMAT fmt) {
     if (!d3d11_device_) return false;
+    if (flip_shader_failed_) return false;
     if (!flip_cs_) {
         Microsoft::WRL::ComPtr<ID3DBlob> blob, err;
         HRESULT hr = D3DCompile(
@@ -732,9 +755,23 @@ bool PicoSpaceProOpenXRBackend::ensure_flip_resources(uint32_t width, uint32_t h
             "depthxr_flip_y.hlsl", nullptr, nullptr,
             "CS_FlipY", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
             &blob, &err);
-        if (FAILED(hr) || !blob) return false;
+        if (FAILED(hr) || !blob) {
+            // The shader source is a constant in this file, so a compile failure is permanent.
+            flip_shader_failed_ = true;
+            std::fprintf(stderr, "[PicoSpaceProOpenXR] Flip shader failed to compile (hr=0x%08lX): %s\n",
+                static_cast<unsigned long>(hr),
+                err ? static_cast<const char*>(err->GetBufferPointer()) : "no compiler output");
+            std::fflush(stderr);
+            return false;
+        }
         hr = d3d11_device_->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &flip_cs_);
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) {
+            flip_shader_failed_ = true;
+            std::fprintf(stderr, "[PicoSpaceProOpenXR] CreateComputeShader for the flip shader failed (hr=0x%08lX).\n",
+                static_cast<unsigned long>(hr));
+            std::fflush(stderr);
+            return false;
+        }
     }
     if (!flip_cb_) {
         D3D11_BUFFER_DESC cbd{};
@@ -800,6 +837,8 @@ bool PicoSpaceProOpenXRBackend::copy_into_swapchain(EyeSwapchain& sc, ID3D11Text
     XrSwapchainImageWaitInfo wi{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
     wi.timeout = XR_INFINITE_DURATION;
     if (XR_FAILED(xrWaitSwapchainImage(sc.handle, &wi))) {
+        // Best-effort release so the image does not stay acquired; there is no recovery if it
+        // fails as well.
         XrSwapchainImageReleaseInfo ri{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
         xrReleaseSwapchainImage(sc.handle, &ri);
         return false;
@@ -840,11 +879,11 @@ bool PicoSpaceProOpenXRBackend::copy_into_swapchain(EyeSwapchain& sc, ID3D11Text
 
                     d3d11_context_->CopyResource(dst_tex, flip_temp_tex_.Get());
                     flipped = true;
-                } else {
+                } else if (flip_warning_ready()) {
                     std::fprintf(stderr, "[PicoSpaceProOpenXR] WARNING: CreateShaderResourceView failed for Flip (fmt=%u)\n",
                         static_cast<unsigned>(flip_fmt_));
                 }
-            } else {
+            } else if (flip_warning_ready()) {
                 std::fprintf(stderr, "[PicoSpaceProOpenXR] WARNING: Flip skipped (bind=0x%X, size=%ux%u, fmt=%u)\n",
                     src_desc.BindFlags, src_desc.Width, src_desc.Height, static_cast<unsigned>(src_desc.Format));
             }

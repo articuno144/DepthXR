@@ -57,6 +57,7 @@ private:
     void mark_session_lost(std::string reason);
     bool copy_into_swapchain(EyeSwapchain& sc, ID3D11Texture2D* src_tex, bool flip_x, bool flip_y);
     bool ensure_flip_resources(uint32_t width, uint32_t height, DXGI_FORMAT fmt);
+    bool flip_warning_ready();
     void destroy_flip_resources();
 
     HeadsetProfile profile_;
@@ -77,6 +78,8 @@ private:
     bool session_lost_ = false;
     std::string session_lost_reason_;
     std::string swapchain_error_;
+    bool flip_shader_failed_ = false;
+    std::chrono::steady_clock::time_point last_flip_warn_tp_{};
     bool cylinder_supported_ = false;
     bool overlay_active_ = false;
     XrEnvironmentBlendMode chosen_blend_mode_ = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
