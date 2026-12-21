@@ -214,30 +214,81 @@ public:
         const float* vyD_ptr = vyD.data();
         const int w_i = static_cast<int>(width);
 
+        struct DepthEdge {
+            float x;
+            float y;
+        };
+        auto depth_edge_at = [&](float u, float v) -> DepthEdge {
+            const float fx = std::clamp(u * wf - 0.5f, 0.0f, max_fx);
+            const float fy = std::clamp(v * hf - 0.5f, 0.0f, max_fy);
+            const int x0 = static_cast<int>(fx);
+            const int y0 = static_cast<int>(fy);
+            const float tx = fx - static_cast<float>(x0);
+            const float ty = fy - static_cast<float>(y0);
+            const int idx = y0 * w_i + x0;
+            const float itx = 1.0f - tx;
+            const float ity = 1.0f - ty;
+            const float rx0 = vxD_ptr[idx] * itx + vxD_ptr[idx + 1] * tx;
+            const float rx1 = vxD_ptr[idx + w_i] * itx + vxD_ptr[idx + w_i + 1] * tx;
+            const float ry0 = vyD_ptr[idx] * itx + vyD_ptr[idx + 1] * tx;
+            const float ry1 = vyD_ptr[idx + w_i] * itx + vyD_ptr[idx + w_i + 1] * tx;
+            return { rx0 * ity + rx1 * ty, ry0 * ity + ry1 * ty };
+        };
+
         auto eval_warp = [&](float sx, float sy, float k1, float ox, float oy) -> float {
             float acc = 0.0f;
             for (const EdgeSample& s : samples) {
                 const float kr = k1 * s.r2;
-                const float u = 0.5f + 0.5f * s.dx * (sx + kr) + ox;
-                const float v = 0.5f + 0.5f * s.dy * (sy + kr) + oy;
-                const float fx = std::clamp(u * wf - 0.5f, 0.0f, max_fx);
-                const float fy = std::clamp(v * hf - 0.5f, 0.0f, max_fy);
-                const int x0 = static_cast<int>(fx);
-                const int y0 = static_cast<int>(fy);
-                const float tx = fx - static_cast<float>(x0);
-                const float ty = fy - static_cast<float>(y0);
-                const int idx = y0 * w_i + x0;
-                const float itx = 1.0f - tx;
-                const float ity = 1.0f - ty;
-                const float rx0 = vxD_ptr[idx] * itx + vxD_ptr[idx + 1] * tx;
-                const float rx1 = vxD_ptr[idx + w_i] * itx + vxD_ptr[idx + w_i + 1] * tx;
-                const float ry0 = vyD_ptr[idx] * itx + vyD_ptr[idx + 1] * tx;
-                const float ry1 = vyD_ptr[idx + w_i] * itx + vyD_ptr[idx + w_i + 1] * tx;
-                const float vx = rx0 * ity + rx1 * ty;
-                const float vy = ry0 * ity + ry1 * ty;
-                acc += s.w * std::fabs(s.nx * vx + s.ny * vy);
+                const DepthEdge d = depth_edge_at(0.5f + 0.5f * s.dx * (sx + kr) + ox,
+                                                  0.5f + 0.5f * s.dy * (sy + kr) + oy);
+                acc += s.w * std::fabs(s.nx * d.x + s.ny * d.y);
             }
             return acc;
+        };
+
+        // The search always finds some warp that scores better than the others, also when the
+        // picture is a menu or a video and has nothing to do with the depth. What tells the two
+        // apart is how much of the depth edges the colour edges account for. Under the right warp
+        // of a real scene that is most of them, in every direction. A chance fit accounts for a few,
+        // or for the one long line it happened to catch.
+        auto explains_depth_edges = [&](const DepthAlignmentParams& p) -> bool {
+            constexpr float kMinExplainedShare = 0.25f;
+            constexpr float kMinDirectionShare = 0.10f;
+
+            float explained_x = 0.0f;
+            float explained_y = 0.0f;
+            for (const EdgeSample& s : samples) {
+                const float kr = p.lens_k1 * s.r2;
+                const DepthEdge d = depth_edge_at(0.5f + 0.5f * s.dx * (p.scale_x + kr) + p.offset_x,
+                                                  0.5f + 0.5f * s.dy * (p.scale_y + kr) + p.offset_y);
+                const float match = s.w * std::fabs(s.nx * d.x + s.ny * d.y);
+                explained_x += match * s.nx * s.nx;
+                explained_y += match * s.ny * s.ny;
+            }
+
+            float total_x = 0.0f;
+            float total_y = 0.0f;
+            for (uint32_t y = roi_y0; y < roi_y1; ++y) {
+                const float dy = 2.0f * (static_cast<float>(y) + 0.5f) / hf - 1.0f;
+                const float dy_iso = dy * inv_aspect;
+                for (uint32_t x = roi_x0; x < roi_x1; ++x) {
+                    const float dx = 2.0f * (static_cast<float>(x) + 0.5f) / wf - 1.0f;
+                    const float kr = p.lens_k1 * (dx * dx + dy_iso * dy_iso);
+                    const DepthEdge d = depth_edge_at(0.5f + 0.5f * dx * (p.scale_x + kr) + p.offset_x,
+                                                      0.5f + 0.5f * dy * (p.scale_y + kr) + p.offset_y);
+                    const float strength = std::sqrt(d.x * d.x + d.y * d.y);
+                    if (strength > 1e-5f) {
+                        total_x += d.x * d.x / strength;
+                        total_y += d.y * d.y / strength;
+                    }
+                }
+            }
+
+            // With depth edges in one direction only, a warp cannot be told from a shift along them.
+            if (std::min(total_x, total_y) < kMinDirectionShare * (total_x + total_y)) {
+                return false;
+            }
+            return explained_x >= kMinExplainedShare * total_x && explained_y >= kMinExplainedShare * total_y;
         };
 
         auto preserves_viewport_framing = [](float s, float k1) noexcept -> bool {
@@ -357,6 +408,10 @@ public:
                 best.lens_k1 = 0.0f;
                 best_score = pure_sc;
             }
+        }
+
+        if (!explains_depth_edges(best)) {
+            return report;
         }
 
         const float ratio = (score_id > 1e-4f) ? (best_score / score_id) : 1.0f;

@@ -912,6 +912,117 @@ void test_shader_maps_bright_float_colours_in_order(StereoShaderRig& rig) {
         "Shader passes colours up to 1.0 unchanged and never maps a brighter colour darker");
 }
 
+// A grey plane with rectangles of random size, place and brightness on it, softened like a
+// downsampled picture. The same seed gives the same plane.
+std::vector<float> random_rectangles(uint32_t seed, int count, int min_size, int max_size) {
+    constexpr int W = static_cast<int>(depthxr::DepthAligner::kGridWidth);
+    constexpr int H = static_cast<int>(depthxr::DepthAligner::kGridHeight);
+    auto next = [&seed](int below) {
+        seed = seed * 1664525u + 1013904223u;
+        return static_cast<int>((seed >> 8) % static_cast<uint32_t>(below));
+    };
+    std::vector<float> sharp(W * H, 0.5f);
+    for (int i = 0; i < count; ++i) {
+        const int w = min_size + next(max_size - min_size), h = min_size + next(max_size - min_size);
+        const int x0 = next(W - 4), y0 = next(H - 4);
+        const float value = static_cast<float>(next(256)) / 255.0f;
+        for (int y = y0; y < std::min(H, y0 + h); ++y) {
+            for (int x = x0; x < std::min(W, x0 + w); ++x) {
+                sharp[y * W + x] = value;
+            }
+        }
+    }
+    std::vector<float> soft = sharp;
+    for (int y = 1; y + 1 < H; ++y) {
+        for (int x = 1; x + 1 < W; ++x) {
+            soft[y * W + x] = (sharp[y * W + x] * 4.0f + sharp[y * W + x - 1] + sharp[y * W + x + 1] +
+                               sharp[(y - 1) * W + x] + sharp[(y + 1) * W + x]) / 8.0f;
+        }
+    }
+    return soft;
+}
+
+void test_depth_aligner_ignores_pictures_unrelated_to_the_depth() {
+    constexpr uint32_t W = depthxr::DepthAligner::kGridWidth;
+    constexpr uint32_t H = depthxr::DepthAligner::kGridHeight;
+    const float aspect = static_cast<float>(W) / static_cast<float>(H);
+
+    // What a pause menu, a map or a video over a paused scene looks like to the aligner: the
+    // colour edges and the depth edges have nothing to do with each other.
+    struct Kind { const char* name; int colour_count, colour_min, colour_max, depth_count; };
+    const Kind kinds[] = {
+        { "large panels", 14, 8, 90, 14 },
+        { "many small boxes", 60, 3, 30, 10 },
+    };
+    int corrections = 0, runs = 0;
+    for (const Kind& kind : kinds) {
+        for (uint32_t seed = 1; seed <= 10; ++seed) {
+            const auto luma = random_rectangles(seed * 2u, kind.colour_count, kind.colour_min, kind.colour_max);
+            const auto depth = random_rectangles(seed * 2u + 1001u, kind.depth_count, 8, 90);
+            depthxr::DepthAligner aligner;
+            aligner.analyze_float_planes(luma.data(), depth.data(), W, H, aspect);
+            aligner.analyze_float_planes(luma.data(), depth.data(), W, H, aspect);
+            corrections += (aligner.state() == depthxr::DepthAlignState::LockedCorrected);
+            ++runs;
+        }
+    }
+    std::printf("  DepthAligner [unrelated colour and depth]: %d of %d pictures made it apply a correction\n", corrections, runs);
+    EXPECT_TRUE(corrections == 0, "Auto DepthAligner applies no correction when the picture is unrelated to the depth");
+
+    // The same pictures shown while a game is running must not undo what the aligner knows.
+    auto related = [&](float scale) {
+        std::vector<float> luma(W * H), depth(W * H);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(W);
+                const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(H);
+                auto world = [](float wu, float wv) {
+                    const bool tower = std::fabs(wu - 0.3f) < 0.05f && wv > 0.25f;
+                    const bool block = std::fabs(wu - 0.7f) < 0.12f && std::fabs(wv - 0.6f) < 0.15f;
+                    const bool ground = wv > 0.8f + 0.05f * std::sin(wu * 9.0f);
+                    return (tower || block || ground) ? 1.0f : 0.0f;
+                };
+                const float object = world(u, v);
+                const float seen = world(0.5f + (u - 0.5f) * scale, 0.5f + (v - 0.5f) * scale);
+                depth[y * W + x] = 0.1f + 0.7f * object;
+                luma[y * W + x] = 0.8f - 0.5f * seen;
+            }
+        }
+        return std::make_pair(std::move(luma), std::move(depth));
+    };
+    const auto menu_luma = random_rectangles(77u, 60, 3, 30);
+
+    {
+        auto [luma, depth] = related(0.92f);
+        depthxr::DepthAligner aligner;
+        aligner.analyze_float_planes(luma.data(), depth.data(), W, H, aspect);
+        aligner.analyze_float_planes(luma.data(), depth.data(), W, H, aspect);
+        const bool corrected = aligner.state() == depthxr::DepthAlignState::LockedCorrected &&
+                               std::fabs(aligner.params().scale_x - 0.92f) < 0.01f;
+        for (int i = 0; i < 6; ++i) {
+            aligner.analyze_float_planes(menu_luma.data(), depth.data(), W, H, aspect);
+        }
+        std::printf("  DepthAligner [menu over a corrected game]: scale %.4f after the menu (0.92 before)\n", aligner.params().scale_x);
+        EXPECT_TRUE(corrected && aligner.state() == depthxr::DepthAlignState::LockedCorrected &&
+                    std::fabs(aligner.params().scale_x - 0.92f) < 0.01f &&
+                    std::fabs(aligner.params().lens_k1) < 0.01f &&
+                    std::fabs(aligner.params().offset_x) < 0.004f && std::fabs(aligner.params().offset_y) < 0.004f,
+            "Auto DepthAligner keeps its correction while a menu covers the game");
+    }
+    {
+        auto [luma, depth] = related(1.0f);
+        depthxr::DepthAligner aligner;
+        aligner.analyze_float_planes(luma.data(), depth.data(), W, H, aspect);
+        aligner.analyze_float_planes(luma.data(), depth.data(), W, H, aspect);
+        const bool aligned = aligner.state() == depthxr::DepthAlignState::LockedAligned;
+        for (int i = 0; i < 6; ++i) {
+            aligner.analyze_float_planes(menu_luma.data(), depth.data(), W, H, aspect);
+        }
+        EXPECT_TRUE(aligned && aligner.state() == depthxr::DepthAlignState::LockedAligned,
+            "Auto DepthAligner stays at 1:1 while a menu covers an aligned game");
+    }
+}
+
 void test_auto_depth_aligner_and_lens_distortion(depthxr::test::StereoShaderRig& rig) {
     constexpr uint32_t W = depthxr::DepthAligner::kGridWidth;
     constexpr uint32_t H = depthxr::DepthAligner::kGridHeight;
@@ -1136,6 +1247,7 @@ int main() {
         test_shader_maps_bright_float_colours_in_order(rig);
     }
     test_auto_depth_aligner_and_lens_distortion(rig);
+    test_depth_aligner_ignores_pictures_unrelated_to_the_depth();
 
     if (g_failures == 0) {
         std::printf("=== ALL TESTS PASSED! ===\n");
