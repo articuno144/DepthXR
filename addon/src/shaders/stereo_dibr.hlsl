@@ -110,15 +110,12 @@ float HudDisparityPx(float widthF)
     return gHudParallaxOffset * 0.01f * widthF;
 }
 
-float3 SoftTonemapSDR(float3 c)
+// The eye images hold colours from 0 to 1 and a float back buffer can hold more. A colour above 1
+// is scaled by its largest channel, which keeps the hue that clamping each channel would shift.
+float3 ClipToDisplayRange(float3 c)
 {
     float peak = max(c.r, max(c.g, c.b));
-    if (peak <= 1.0f)
-    {
-        return saturate(c);
-    }
-    float mappedPeak = 1.0f - exp(-peak);
-    return saturate(c * (mappedPeak / max(peak, 1e-5f)));
+    return saturate(c / max(peak, 1.0f));
 }
 
 float ComputeAlphaContamination(float3 c, float3 fgCol, float3 bgCol)
@@ -185,7 +182,7 @@ float SampleRawDepthUV(float2 uv)
 
 float3 SamplePrepColorUV(float2 uv)
 {
-    return SoftTonemapSDR(gPrepColorTex.SampleLevel(gLinearClamp, saturate(uv), 0).rgb);
+    return ClipToDisplayRange(gPrepColorTex.SampleLevel(gLinearClamp, saturate(uv), 0).rgb);
 }
 
 // A HUD is drawn at the near plane, so its depth says nothing about the scene.
@@ -423,11 +420,11 @@ float4 SampleWarpedEye(
     {
         float bestSrcY = clamp(float(y) + headShiftY * (1.0f - bestDepth) * 0.15f, 0.0f, heightF - 1.0f);
         float2 eyeUv = float2((bestSrcX + 0.5f) * invW, (bestSrcY + 0.5f) * invH);
-        float3 col = SoftTonemapSDR(gSourceColorTex.SampleLevel(gLinearClamp, eyeUv, 0).rgb);
+        float3 col = ClipToDisplayRange(gSourceColorTex.SampleLevel(gLinearClamp, eyeUv, 0).rgb);
         return float4(col, 0.10f + 0.90f * saturate(bestDepth));
     }
     float2 bgUv = float2((bgSrcX + 0.5f) * invW, uvY);
-    float3 bgCol = SoftTonemapSDR(gSourceColorTex.SampleLevel(gLinearClamp, bgUv, 0).rgb);
+    float3 bgCol = ClipToDisplayRange(gSourceColorTex.SampleLevel(gLinearClamp, bgUv, 0).rgb);
     return float4(bgCol, 0.0f);
 }
 
@@ -473,8 +470,8 @@ void CS_StereoSynthesize(
     {
         float hudUvL = saturate(uv.x + centerInfo.x * invW);
         float hudUvR = saturate(uv.x - centerInfo.x * invW);
-        float3 colL  = SoftTonemapSDR(gSourceColorTex.SampleLevel(gLinearClamp, float2(hudUvL, uv.y), 0).rgb);
-        float3 colR  = SoftTonemapSDR(gSourceColorTex.SampleLevel(gLinearClamp, float2(hudUvR, uv.y), 0).rgb);
+        float3 colL  = ClipToDisplayRange(gSourceColorTex.SampleLevel(gLinearClamp, float2(hudUvL, uv.y), 0).rgb);
+        float3 colR  = ClipToDisplayRange(gSourceColorTex.SampleLevel(gLinearClamp, float2(hudUvR, uv.y), 0).rgb);
         gRawLeftOut[outCoord]  = float4(colL, kHudAlpha);
         gRawRightOut[outCoord] = float4(colR, kHudAlpha);
         return;
@@ -1053,7 +1050,7 @@ void CS_DownsampleAlign(uint3 dtid : SV_DispatchThreadID)
         return;
 
     float2 uv = (float2(dtid.xy) + 0.5f) / float2(float(kAlignW), float(kAlignH));
-    float3 col = SoftTonemapSDR(gPrepColorTex.SampleLevel(gLinearClamp, uv, 0).rgb);
+    float3 col = ClipToDisplayRange(gPrepColorTex.SampleLevel(gLinearClamp, uv, 0).rgb);
     float luma = saturate(dot(col, float3(0.299f, 0.587f, 0.114f)));
 
     float2 texel = float2(1.0f / float(kAlignW), 1.0f / float(kAlignH));

@@ -881,6 +881,37 @@ void test_shader_keeps_the_picture_in_order_at_the_side_edges(StereoShaderRig& r
         "Shader keeps the picture in order at the side edges at the largest disparity");
 }
 
+void test_shader_maps_bright_float_colours_in_order(StereoShaderRig& rig) {
+    constexpr uint32_t W = 256, H = 16, kRow = 8;
+    // A float back buffer with a grey ramp from 0.5 to 2.0, and no depth.
+    ShaderScene scene;
+    scene.width = W;
+    scene.height = H;
+    scene.color_float.resize(W * H * 4);
+    auto ramp = [&](uint32_t x) { return 0.5f + 1.5f * static_cast<float>(x) / static_cast<float>(W - 1); };
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            float* px = &scene.color_float[(y * W + x) * 4];
+            px[0] = px[1] = px[2] = ramp(x);
+            px[3] = 1.0f;
+        }
+    }
+
+    const ShaderFrame frame = rig.render(scene);
+    int darker_steps = 0, wrong_values = 0;
+    for (uint32_t x = 0; x < W; ++x) {
+        const int shown = red_of(frame.left[kRow * W + x]);
+        const int want = static_cast<int>(std::lround(std::min(ramp(x), 1.0f) * 255.0f));
+        wrong_values += (std::abs(shown - want) > 1);
+        if (x > 0) {
+            darker_steps += (shown < red_of(frame.left[kRow * W + x - 1]));
+        }
+    }
+    std::printf("  Grey ramp 0.5 to 2.0 from a float back buffer: %d steps get darker, %d values off\n", darker_steps, wrong_values);
+    EXPECT_TRUE(darker_steps == 0 && wrong_values == 0,
+        "Shader passes colours up to 1.0 unchanged and never maps a brighter colour darker");
+}
+
 void test_auto_depth_aligner_and_lens_distortion(depthxr::test::StereoShaderRig& rig) {
     constexpr uint32_t W = depthxr::DepthAligner::kGridWidth;
     constexpr uint32_t H = depthxr::DepthAligner::kGridHeight;
@@ -1102,6 +1133,7 @@ int main() {
         test_shader_hud_parallax_moves_the_hud_as_one_piece(rig);
         test_shader_reads_depth_inside_the_viewport_only(rig);
         test_shader_keeps_the_picture_in_order_at_the_side_edges(rig);
+        test_shader_maps_bright_float_colours_in_order(rig);
     }
     test_auto_depth_aligner_and_lens_distortion(rig);
 
