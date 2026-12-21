@@ -100,7 +100,7 @@ inline bool load_headset_profile_from_json(const std::string& path, HeadsetProfi
         }
         nlohmann::json j;
         ifs >> j;
-        HeadsetProfile p = make_pico_space_pro_profile();
+        HeadsetProfile p = out_profile;
         p.id = j.value("id", p.id);
         p.display_name = j.value("display_name", p.display_name);
         p.vendor = j.value("vendor", p.vendor);

@@ -135,6 +135,27 @@ void test_headset_profile_and_extensibility() {
     EXPECT_TRUE(ok && loaded.id == pico.id && loaded.caps.per_eye_width == 3840,
         "HeadsetProfile JSON round-trip");
 
+    // A profile file states what it overrides, so the rest has to survive from the profile the
+    // caller passed in, not from the built-in PICO one.
+    depthxr::HeadsetProfile partial;
+    partial.id = "desktop_diagnostic";
+    partial.display_name = "Desktop Diagnostic Sink";
+    partial.caps.preferred_refresh_hz = 72.0f;
+    const std::string partial_path = "test_partial_profile.json";
+    {
+        std::ofstream ofs(partial_path);
+        ofs << R"({ "capabilities": { "per_eye_width": 1600, "per_eye_height": 1400 } })";
+    }
+    const bool partial_ok = depthxr::load_headset_profile_from_json(partial_path, partial, err);
+    DeleteFileA(partial_path.c_str());
+    EXPECT_TRUE(partial_ok &&
+        partial.id == "desktop_diagnostic" &&
+        partial.display_name == "Desktop Diagnostic Sink" &&
+        partial.caps.preferred_refresh_hz == 72.0f &&
+        partial.caps.per_eye_width == 1600 &&
+        partial.caps.per_eye_height == 1400,
+        "A profile file overrides only the fields it names");
+
     // Verify HeadsetBackendRegistry extensibility with a custom mock third-party HMD backend
     class DummyThirdPartyBackend final : public depthxr::IHeadsetBackend {
     public:
