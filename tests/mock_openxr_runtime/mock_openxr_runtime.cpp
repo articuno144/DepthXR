@@ -25,7 +25,7 @@
 #endif
 #include <Windows.h>
 #include <d3d11.h>
-#include <dxgi.h>
+#include <dxgi1_6.h>
 #include <wrl/client.h>
 
 #define XR_USE_PLATFORM_WIN32
@@ -338,12 +338,16 @@ XrResult XRAPI_CALL mock_xrGetD3D11GraphicsRequirementsKHR(
     reqs->adapterLuid = { 0, 0 };
     ComPtr<IDXGIFactory1> fac;
     if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fac)))) {
+        // A game renders on the high-performance GPU, so that is the one a headset hangs off.
         ComPtr<IDXGIAdapter1> adp;
-        if (SUCCEEDED(fac->EnumAdapters1(0, &adp))) {
-            DXGI_ADAPTER_DESC1 desc{};
-            if (SUCCEEDED(adp->GetDesc1(&desc))) {
-                reqs->adapterLuid = desc.AdapterLuid;
-            }
+        ComPtr<IDXGIFactory6> fac6;
+        if (FAILED(fac.As(&fac6)) ||
+            FAILED(fac6->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adp)))) {
+            fac->EnumAdapters1(0, &adp);
+        }
+        DXGI_ADAPTER_DESC1 desc{};
+        if (adp && SUCCEEDED(adp->GetDesc1(&desc))) {
+            reqs->adapterLuid = desc.AdapterLuid;
         }
     }
     if (env_flag("DEPTHXR_MOCK_FOREIGN_LUID")) {
