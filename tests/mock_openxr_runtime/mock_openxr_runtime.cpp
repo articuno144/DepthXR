@@ -16,7 +16,6 @@
 //   DEPTHXR_MOCK_NO_RGBA8=1               list only BGRA swapchain formats
 //   DEPTHXR_MOCK_NO_CYLINDER=1            do not list XR_KHR_composition_layer_cylinder
 //   DEPTHXR_MOCK_FOREIGN_LUID=1           require an adapter LUID no adapter has, and feature level 12_1
-//   DEPTHXR_MOCK_NO_BLEND_MODES=1         do not expose xrEnumerateEnvironmentBlendModes
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -784,12 +783,6 @@ XrResult XRAPI_CALL mock_xrEndFrame(XrSession, const XrFrameEndInfo* fei) {
 XrResult XRAPI_CALL mock_xrGetInstanceProcAddr(XrInstance, const char* name, PFN_xrVoidFunction* fn) {
     if (!name || !fn) return XR_ERROR_VALIDATION_FAILURE;
     *fn = nullptr;
-
-    // Reproduces a runtime that does not expose a function the host calls unconditionally.
-    if (env_flag("DEPTHXR_MOCK_NO_BLEND_MODES") &&
-        std::strcmp(name, "xrEnumerateEnvironmentBlendModes") == 0) {
-        return XR_ERROR_FUNCTION_UNSUPPORTED;
-    }
 
 #define MATCH_XR(func) if (std::strcmp(name, #func) == 0) { *fn = reinterpret_cast<PFN_xrVoidFunction>(&mock_##func); return XR_SUCCESS; }
     MATCH_XR(xrEnumerateInstanceExtensionProperties)
