@@ -394,6 +394,12 @@ int main(int argc, char** argv) {
         return ok ? kExitOk : kExitProbeNotReady;
     }
 
+    // The newest build owns the add-on's auto-launch, even when an older instance still holds
+    // the single-instance mutex below and this one exits at that check.
+    if (!no_register) {
+        register_host_exe_path_in_registry();
+    }
+
     HANDLE single_instance_mtx = CreateMutexW(nullptr, FALSE, depthxr::kHostSingleInstanceMutexName);
     const DWORD mutex_err = GetLastError();
     // An elevated host owns a mutex a normal host may not open, which is still another instance.
@@ -407,11 +413,6 @@ int main(int argc, char** argv) {
         return kExitOk;
     }
     depthxr::UniqueHandle single_instance_guard(single_instance_mtx);
-
-    // Only the instance that owns the headset may point the add-on's auto-launch at itself.
-    if (!no_register) {
-        register_host_exe_path_in_registry();
-    }
 
     if (SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) == 0) {
         std::fprintf(stderr, "[DepthXRHost] SetPriorityClass(HIGH_PRIORITY_CLASS) failed (err=%lu); frame pacing may stutter.\n",
