@@ -19,6 +19,7 @@
 //   DEPTHXR_MOCK_FAIL_WAIT_AFTER=<N>      fail the Nth xrWaitSwapchainImage, leaving its image acquired
 //   DEPTHXR_MOCK_FAIL_RELEASE_AFTER=<N>   fail the Nth xrReleaseSwapchainImage, leaving its image acquired
 //   DEPTHXR_MOCK_REFUSE_FRAMES=1          fail every xrEndFrame
+//   DEPTHXR_MOCK_SLOW_MS=<ms>             take this long to create and to destroy an instance
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -248,6 +249,7 @@ XrResult XRAPI_CALL mock_xrEnumerateInstanceExtensionProperties(
 }
 
 XrResult XRAPI_CALL mock_xrCreateInstance(const XrInstanceCreateInfo* info, XrInstance* instance) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(env_count("DEPTHXR_MOCK_SLOW_MS")));
     std::lock_guard<std::mutex> lock(g_mock.mutex);
 
     const auto exts = supported_extensions();
@@ -300,6 +302,7 @@ XrResult XRAPI_CALL mock_xrCreateInstance(const XrInstanceCreateInfo* info, XrIn
 }
 
 XrResult XRAPI_CALL mock_xrDestroyInstance(XrInstance) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(env_count("DEPTHXR_MOCK_SLOW_MS")));
     std::lock_guard<std::mutex> lock(g_mock.mutex);
     write_mock_summary();
     g_mock.swapchains.clear();

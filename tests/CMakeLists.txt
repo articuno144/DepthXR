@@ -200,6 +200,20 @@ set_tests_properties(depthxr_host_eye_image_headset_left PROPERTIES
     SKIP_REGULAR_EXPRESSION "an elevated process ignores XR_RUNTIME_JSON"
 )
 
+# One game right after another, with the --auto-exit the add-on starts the host with.
+add_test(NAME depthxr_host_eye_image_next_game
+    COMMAND depthxr_host_eye_image_test
+        "$<TARGET_FILE:DepthXRHost>"
+        "$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json"
+        "${CMAKE_CURRENT_BINARY_DIR}/host_eye_image_next_game_dump"
+        --next-game
+)
+set_tests_properties(depthxr_host_eye_image_next_game PROPERTIES
+    LABELS gpu
+    TIMEOUT 180
+    SKIP_REGULAR_EXPRESSION "an elevated process ignores XR_RUNTIME_JSON"
+)
+
 # 5. One case per scripted mock failure, each looking for the line the host prints for it. The
 # host keeps running after every one of them, so the last arguments say when a run ends.
 function(depthxr_add_mock_failure_test name mock_switch expected_line)

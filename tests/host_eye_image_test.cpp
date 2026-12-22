@@ -14,11 +14,15 @@
 // 3D from inside it. The run passes when the host stays out until this program asks it back,
 // the way the add-on does on F12, and then shows frames again.
 //
+// With --next-game the game closes and another one starts while the host, which runs with
+// --auto-exit, still lets go of the headset. The run passes when the host shows that game too
+// and exits by itself once it has closed as well.
+//
 // In every mode the host's heartbeat must never go stale while the host runs, because the
 // add-on takes a silent host for a broken one and tells the player to close it.
 //
 // usage: depthxr_host_eye_image_test <DepthXRHost.exe> <depthxr_mock_openxr.json> <dump dir>
-//                                    [--headset-refused | --headset-left]
+//                                    [--headset-refused | --headset-left | --next-game]
 
 #include <depthxr/ipc_protocol.hpp>
 #include <depthxr/stereo_params.hpp>
@@ -56,7 +60,7 @@ constexpr double kRightLuma = 0.587 * 255.0;
 constexpr double kLumaTolerance = 2.0;
 constexpr uint64_t kDepthFrameTarget = 60;
 // Covers the host's wait before its second reconnect, which is longer than kHeartbeatTimeoutMs.
-constexpr uint32_t kRefusedRunSeconds = 7;
+constexpr uint32_t kRefusedRunSeconds = 6;
 // DepthXRHost's exit code for --timeout-sec.
 constexpr DWORD kHostExitTimeout = 4;
 // The mock ends the session after the first number of frames, so the host reaches the second
@@ -65,8 +69,13 @@ constexpr uint64_t kFramesBeforeLeaving = 60;
 constexpr uint64_t kFramesToReach = 90;
 // Twice the time after which a host that does not stay out connects again.
 constexpr auto kStayOutTime = std::chrono::seconds(3);
+// The next game starts this long after the last one closed, well within the time the mock takes
+// to end a session.
+constexpr auto kTimeBetweenGames = std::chrono::milliseconds(200);
+constexpr char kSlowRuntimeMs[] = "500";
 
-enum class Mode { ShowsImages, HeadsetRefused, HeadsetLeft };
+enum class Mode { ShowsImages, HeadsetRefused, HeadsetLeft, NextGame };
+enum class Handover { FirstGameRuns, FirstGameClosed, NextGameStarted, HostConnects, NextGameClosed };
 
 int g_failures = 0;
 
@@ -137,6 +146,9 @@ std::wstring build_command_line(const std::string& host_exe, Mode mode) {
     case Mode::HeadsetLeft:
         cmd += L" --exit-after-frames " + std::to_wstring(kFramesToReach) + L" --timeout-sec 25";
         break;
+    case Mode::NextGame:
+        cmd += L" --auto-exit --timeout-sec 25";
+        break;
     }
     return cmd;
 }
@@ -185,15 +197,23 @@ void check_loopback_report(const std::filesystem::path& dump_dir) {
 
 int main(int argc, char** argv) {
     Mode mode = Mode::ShowsImages;
-    bool args_ok = (argc == 4);
+    bool args_ok = (argc == 4 || argc == 5);
     if (argc == 5) {
         const std::string flag = argv[4];
-        args_ok = (flag == "--headset-refused" || flag == "--headset-left");
-        mode = (flag == "--headset-left") ? Mode::HeadsetLeft : Mode::HeadsetRefused;
+        if (flag == "--headset-refused") {
+            mode = Mode::HeadsetRefused;
+        } else if (flag == "--headset-left") {
+            mode = Mode::HeadsetLeft;
+        } else if (flag == "--next-game") {
+            mode = Mode::NextGame;
+        } else {
+            args_ok = false;
+        }
     }
     if (!args_ok) {
         std::fprintf(stderr,
-            "usage: %s <DepthXRHost.exe> <depthxr_mock_openxr.json> <dump dir> [--headset-refused | --headset-left]\n",
+            "usage: %s <DepthXRHost.exe> <depthxr_mock_openxr.json> <dump dir> "
+            "[--headset-refused | --headset-left | --next-game]\n",
             argv[0]);
         return 2;
     }
@@ -302,6 +322,8 @@ int main(int argc, char** argv) {
         SetEnvironmentVariableA("DEPTHXR_MOCK_FOREIGN_LUID", "1");
     } else if (mode == Mode::HeadsetLeft) {
         SetEnvironmentVariableA("DEPTHXR_MOCK_EXIT_AFTER", std::to_string(kFramesBeforeLeaving).c_str());
+    } else if (mode == Mode::NextGame) {
+        SetEnvironmentVariableA("DEPTHXR_MOCK_SLOW_MS", kSlowRuntimeMs);
     }
 
     auto& h = shm.get()->host;
@@ -310,6 +332,16 @@ int main(int argc, char** argv) {
     std::optional<std::chrono::steady_clock::time_point> left_at;
     bool asked_back = false;
     bool came_back_unasked = false;
+    Handover handover = Handover::FirstGameRuns;
+    std::chrono::steady_clock::time_point game_closed_at;
+    bool game_running = true;
+    const auto set_game_running = [&](bool running) {
+        game_running = running;
+        a.generation.store(running ? 2u : 0u, std::memory_order_release);
+        a.stereo_active.store(running ? 1u : 0u, std::memory_order_release);
+        a.producer_heartbeat_ms.store(running ? now_ms() : 0u, std::memory_order_release);
+        a.producer_pid.store(running ? GetCurrentProcessId() : 0u, std::memory_order_release);
+    };
 
     std::wstring cmd = build_command_line(host_exe, mode);
     STARTUPINFOW si{};
@@ -333,11 +365,13 @@ int main(int argc, char** argv) {
             g_failures += 1;
             break;
         }
-        frame += 1;
-        context4->Signal(fence.Get(), frame);
-        context->Flush();
-        a.producer_heartbeat_ms.store(now_ms(), std::memory_order_relaxed);
-        a.latest_frame_index.store(frame, std::memory_order_release);
+        if (game_running) {
+            frame += 1;
+            context4->Signal(fence.Get(), frame);
+            context->Flush();
+            a.producer_heartbeat_ms.store(now_ms(), std::memory_order_relaxed);
+            a.latest_frame_index.store(frame, std::memory_order_release);
+        }
 
         const uint64_t beat = h.host_heartbeat_ms.load(std::memory_order_acquire);
         if (beat != 0) {
@@ -357,6 +391,37 @@ int main(int argc, char** argv) {
             } else if (now_tp - *left_at >= kStayOutTime) {
                 h.reconnect_seq.fetch_add(1, std::memory_order_acq_rel);
                 asked_back = true;
+            }
+        }
+
+        if (mode == Mode::NextGame) {
+            const bool connected = h.headset_connected.load(std::memory_order_acquire) != 0;
+            const auto now_tp = std::chrono::steady_clock::now();
+            switch (handover) {
+            case Handover::FirstGameRuns:
+                if (connected) {
+                    set_game_running(false);
+                    game_closed_at = now_tp;
+                    handover = Handover::FirstGameClosed;
+                }
+                break;
+            case Handover::FirstGameClosed:
+                if (now_tp - game_closed_at >= kTimeBetweenGames) {
+                    set_game_running(true);
+                    handover = Handover::NextGameStarted;
+                }
+                break;
+            case Handover::NextGameStarted:
+                if (!connected) handover = Handover::HostConnects;
+                break;
+            case Handover::HostConnects:
+                if (connected) {
+                    set_game_running(false);
+                    handover = Handover::NextGameClosed;
+                }
+                break;
+            case Handover::NextGameClosed:
+                break;
             }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -386,6 +451,10 @@ int main(int argc, char** argv) {
         check(left_at.has_value(), "The host released the headset when the player left from inside it");
         check(!came_back_unasked, "The host stayed out until it was asked back");
         check(asked_back && host_exit == 0, "The host came back when asked and reached its frame target");
+        break;
+    case Mode::NextGame:
+        check(handover == Handover::NextGameClosed, "The host showed the game that followed right after the first");
+        check(host_exit == 0, "The host exited by itself once no game was left");
         break;
     }
 
