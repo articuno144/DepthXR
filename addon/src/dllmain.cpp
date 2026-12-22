@@ -98,7 +98,8 @@ bool host_is_responding() {
 }
 
 bool host_process_exists() {
-    HANDLE h_mtx = OpenMutexW(SYNCHRONIZE, FALSE, kHostSingleInstanceMutexName);
+    const std::wstring name = instance_object_name(kHostSingleInstanceMutexName);
+    HANDLE h_mtx = OpenMutexW(SYNCHRONIZE, FALSE, name.c_str());
     if (h_mtx != nullptr) {
         CloseHandle(h_mtx);
         return true;
@@ -344,7 +345,7 @@ void init_ipc_and_profile() {
     g_state.profile_path = g_state.game_dir / L"DepthXR.json";
     load_profile();
 
-    if (g_state.ipc.create_or_open(kIpcSharedMemoryName)) {
+    if (g_state.ipc.create_or_open(instance_object_name(kIpcSharedMemoryName).c_str())) {
         reshade::log::message(reshade::log::level::info, "Shared memory IPC ready.");
     } else {
         reshade::log::message(reshade::log::level::error, "Failed to open shared memory IPC!");

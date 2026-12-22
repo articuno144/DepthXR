@@ -18,6 +18,17 @@ inline uint64_t now_ms() noexcept {
     return GetTickCount64();
 }
 
+// The add-on and the host find each other through kernel objects with fixed names. A test puts a
+// name of its own into DEPTHXR_INSTANCE, which the processes it starts inherit, and so stays
+// clear of a game that is running on the same machine.
+inline std::wstring instance_object_name(const wchar_t* name) {
+    const DWORD size = GetEnvironmentVariableW(L"DEPTHXR_INSTANCE", nullptr, 0);
+    if (size <= 1) return name;
+    std::wstring instance(size, L'\0');
+    instance.resize(GetEnvironmentVariableW(L"DEPTHXR_INSTANCE", instance.data(), size));
+    return std::wstring(name) + L"_" + instance;
+}
+
 class UniqueHandle {
 public:
     UniqueHandle() = default;

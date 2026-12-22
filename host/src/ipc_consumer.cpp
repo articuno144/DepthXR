@@ -20,7 +20,7 @@ bool too_soon_to_retry(uint64_t failed_key, uint64_t failed_at_ms, uint64_t key,
 }
 
 bool IpcConsumer::initialize() {
-    if (!shm_.create_or_open(kIpcSharedMemoryName)) {
+    if (!shm_.create_or_open(instance_object_name(kIpcSharedMemoryName).c_str())) {
         return false;
     }
     auto& h = shm_.get()->host;

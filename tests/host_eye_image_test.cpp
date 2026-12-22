@@ -202,13 +202,9 @@ int main(int argc, char** argv) {
     const std::filesystem::path dump_dir = argv[3];
 
     // A host that is already running would take the frames published below for a game and put
-    // them on its headset.
-    HANDLE running_host = OpenMutexW(SYNCHRONIZE, FALSE, kHostSingleInstanceMutexName);
-    if (running_host != nullptr || GetLastError() == ERROR_ACCESS_DENIED) {
-        if (running_host != nullptr) CloseHandle(running_host);
-        std::printf("Another DepthXRHost instance is already running, nothing to test against.\n");
-        return 0;
-    }
+    // them on its headset, and a running game would write to the same block.
+    SetEnvironmentVariableW(L"DEPTHXR_INSTANCE",
+        (L"eye_image_test_" + std::to_wstring(GetCurrentProcessId())).c_str());
 
     std::error_code ec;
     std::filesystem::remove_all(dump_dir, ec);
@@ -261,25 +257,13 @@ int main(int argc, char** argv) {
     }
 
     SharedMemoryMapping<SharedMemoryBlock> shm;
-    if (!shm.create_or_open(kIpcSharedMemoryName)) {
+    if (!shm.create_or_open(instance_object_name(kIpcSharedMemoryName).c_str())) {
         std::fprintf(stderr, "[FAIL] Cannot map the DepthXR IPC block\n");
         return 1;
     }
     auto& a = shm.get()->addon;
 
-    const uint32_t self = GetCurrentProcessId();
-    uint32_t owner = a.producer_pid.load(std::memory_order_acquire);
-    if (owner != 0 && owner != self &&
-        heartbeat_is_fresh(a.producer_heartbeat_ms.load(std::memory_order_acquire), now_ms())) {
-        std::printf("Another DepthXR producer is already running (pid %u), nothing to test against.\n", owner);
-        return 0;
-    }
-    if (owner != self && !a.producer_pid.compare_exchange_strong(owner, self, std::memory_order_acq_rel)) {
-        std::printf("Another DepthXR producer is already running, nothing to test against.\n");
-        return 0;
-    }
-
-    a.generation.store(0, std::memory_order_release);
+    a.producer_pid.store(GetCurrentProcessId(), std::memory_order_release);
     a.magic = kIpcMagic;
     a.protocol_version = kIpcProtocolVersion;
     a.graphics_api = static_cast<uint32_t>(GraphicsApi::D3D11);
@@ -321,7 +305,6 @@ int main(int argc, char** argv) {
     }
 
     auto& h = shm.get()->host;
-    const uint64_t beat_before_start = h.host_heartbeat_ms.load(std::memory_order_acquire);
     bool host_beat_seen = false;
     uint64_t longest_host_silence_ms = 0;
     std::optional<std::chrono::steady_clock::time_point> left_at;
@@ -357,7 +340,7 @@ int main(int argc, char** argv) {
         a.latest_frame_index.store(frame, std::memory_order_release);
 
         const uint64_t beat = h.host_heartbeat_ms.load(std::memory_order_acquire);
-        if (beat != 0 && beat != beat_before_start) {
+        if (beat != 0) {
             host_beat_seen = true;
             const uint64_t now = now_ms();
             longest_host_silence_ms = std::max(longest_host_silence_ms, now > beat ? now - beat : 0);
@@ -405,12 +388,6 @@ int main(int argc, char** argv) {
         check(asked_back && host_exit == 0, "The host came back when asked and reached its frame target");
         break;
     }
-
-    a.stereo_active.store(0, std::memory_order_release);
-    a.generation.store(0, std::memory_order_release);
-    a.producer_heartbeat_ms.store(0, std::memory_order_release);
-    uint32_t release_self = self;
-    a.producer_pid.compare_exchange_strong(release_self, 0, std::memory_order_acq_rel);
 
     if (mode == Mode::ShowsImages) {
         check_loopback_report(dump_dir);

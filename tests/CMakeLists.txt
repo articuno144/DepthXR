@@ -58,7 +58,9 @@ file(GENERATE
 
 # 3. DepthXRHost through the genuine Khronos loader and the mock runtime. Every case below
 # passes --expect-runtime, so the host starts on the mock or not at all. The loader ignores
-# XR_RUNTIME_JSON in an elevated process, and there the cases skip.
+# XR_RUNTIME_JSON in an elevated process, and there the cases skip. DEPTHXR_INSTANCE gives a
+# case its own shared memory and single-instance mutex, so the cases can run side by side and
+# leave a running game alone.
 
 # The host must refuse a runtime other than the one a test names. Needs no GPU.
 add_test(NAME depthxr_host_refuses_other_runtime
@@ -70,12 +72,12 @@ add_test(NAME depthxr_host_refuses_other_runtime
 )
 set_tests_properties(depthxr_host_refuses_other_runtime PROPERTIES
     TIMEOUT 60
-    ENVIRONMENT "XR_RUNTIME_JSON=$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json"
+    ENVIRONMENT "XR_RUNTIME_JSON=$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json;DEPTHXR_INSTANCE=depthxr_host_refuses_other_runtime"
     PASS_REGULAR_EXPRESSION "Not starting"
 )
 
 # The smoke test needs no game and writes no registry value. It creates a D3D11 device on the
-# default adapter, hence the gpu label. It skips when another host already owns the headset.
+# default adapter, hence the gpu label.
 add_test(NAME depthxr_host_mock_openxr_smoke
     COMMAND "$<TARGET_FILE:DepthXRHost>"
         --eager-session
@@ -87,9 +89,9 @@ add_test(NAME depthxr_host_mock_openxr_smoke
 set_tests_properties(depthxr_host_mock_openxr_smoke PROPERTIES
     LABELS gpu
     TIMEOUT 90
-    ENVIRONMENT "XR_RUNTIME_JSON=$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json"
+    ENVIRONMENT "XR_RUNTIME_JSON=$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json;DEPTHXR_INSTANCE=depthxr_host_mock_openxr_smoke"
     PASS_REGULAR_EXPRESSION "Reached target frames"
-    SKIP_REGULAR_EXPRESSION "Another DepthXRHost instance is already running;an elevated process ignores XR_RUNTIME_JSON"
+    SKIP_REGULAR_EXPRESSION "an elevated process ignores XR_RUNTIME_JSON"
 )
 
 # The same run in the one configuration the add-on ever launches.
@@ -107,9 +109,9 @@ add_test(NAME depthxr_host_mock_openxr_addon_options
 set_tests_properties(depthxr_host_mock_openxr_addon_options PROPERTIES
     LABELS gpu
     TIMEOUT 90
-    ENVIRONMENT "XR_RUNTIME_JSON=$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json"
+    ENVIRONMENT "XR_RUNTIME_JSON=$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json;DEPTHXR_INSTANCE=depthxr_host_mock_openxr_addon_options"
     PASS_REGULAR_EXPRESSION "Reached target frames"
-    SKIP_REGULAR_EXPRESSION "Another DepthXRHost instance is already running;an elevated process ignores XR_RUNTIME_JSON"
+    SKIP_REGULAR_EXPRESSION "an elevated process ignores XR_RUNTIME_JSON"
 )
 
 # 4. End-to-end check that the host shows the eye images an add-on publishes. The test program
@@ -143,7 +145,7 @@ add_test(NAME depthxr_host_eye_image
 set_tests_properties(depthxr_host_eye_image PROPERTIES
     LABELS gpu
     TIMEOUT 180
-    SKIP_REGULAR_EXPRESSION "Another DepthXR producer is already running;Another DepthXRHost instance is already running;an elevated process ignores XR_RUNTIME_JSON"
+    SKIP_REGULAR_EXPRESSION "an elevated process ignores XR_RUNTIME_JSON"
 )
 
 # The same run with the Nth swapchain image wait failed, which leaves that image acquired. The
@@ -160,7 +162,7 @@ set_tests_properties(depthxr_host_eye_image_wait_failure PROPERTIES
     TIMEOUT 180
     ENVIRONMENT "DEPTHXR_MOCK_FAIL_WAIT_AFTER=5"
     FAIL_REGULAR_EXPRESSION "called twice without a release;swapchain does not exist;submit_stereo_frame failed"
-    SKIP_REGULAR_EXPRESSION "Another DepthXR producer is already running;Another DepthXRHost instance is already running;an elevated process ignores XR_RUNTIME_JSON"
+    SKIP_REGULAR_EXPRESSION "an elevated process ignores XR_RUNTIME_JSON"
 )
 
 # The same producer against a runtime that refuses the game's GPU, which the test program asks
@@ -176,7 +178,7 @@ add_test(NAME depthxr_host_eye_image_headset_refused
 set_tests_properties(depthxr_host_eye_image_headset_refused PROPERTIES
     LABELS gpu
     TIMEOUT 180
-    SKIP_REGULAR_EXPRESSION "Another DepthXR producer is already running;Another DepthXRHost instance is already running;an elevated process ignores XR_RUNTIME_JSON"
+    SKIP_REGULAR_EXPRESSION "an elevated process ignores XR_RUNTIME_JSON"
 )
 
 # The same producer when the player leaves 3D from inside the headset. The host has to stay out
@@ -191,7 +193,7 @@ add_test(NAME depthxr_host_eye_image_headset_left
 set_tests_properties(depthxr_host_eye_image_headset_left PROPERTIES
     LABELS gpu
     TIMEOUT 180
-    SKIP_REGULAR_EXPRESSION "Another DepthXR producer is already running;Another DepthXRHost instance is already running;an elevated process ignores XR_RUNTIME_JSON"
+    SKIP_REGULAR_EXPRESSION "an elevated process ignores XR_RUNTIME_JSON"
 )
 
 # 5. One case per scripted mock failure, each looking for the line the host prints for it. The
@@ -208,9 +210,9 @@ function(depthxr_add_mock_failure_test name mock_switch expected_line)
     set_tests_properties(${name} PROPERTIES
         LABELS gpu
         TIMEOUT 60
-        ENVIRONMENT "XR_RUNTIME_JSON=$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json;${mock_switch}"
+        ENVIRONMENT "XR_RUNTIME_JSON=$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json;DEPTHXR_INSTANCE=${name};${mock_switch}"
         PASS_REGULAR_EXPRESSION "${expected_line}"
-        SKIP_REGULAR_EXPRESSION "Another DepthXRHost instance is already running;an elevated process ignores XR_RUNTIME_JSON"
+        SKIP_REGULAR_EXPRESSION "an elevated process ignores XR_RUNTIME_JSON"
     )
 endfunction()
 
@@ -240,21 +242,3 @@ depthxr_add_mock_failure_test(depthxr_host_mock_runtime_exit
     --timeout-sec 4)
 set_tests_properties(depthxr_host_mock_runtime_exit PROPERTIES
     FAIL_REGULAR_EXPRESSION "runtime ended the session.*Backend '[^']*' initialized")
-
-# Every case above starts a host, and only one host at a time may hold the single-instance
-# mutex, so a parallel ctest has to run them one after another.
-set_tests_properties(
-    depthxr_host_mock_openxr_smoke
-    depthxr_host_mock_openxr_addon_options
-    depthxr_host_eye_image
-    depthxr_host_eye_image_wait_failure
-    depthxr_host_eye_image_headset_refused
-    depthxr_host_eye_image_headset_left
-    depthxr_host_mock_no_rgba8
-    depthxr_host_mock_no_cylinder
-    depthxr_host_mock_foreign_luid
-    depthxr_host_mock_session_loss
-    depthxr_host_mock_instance_loss
-    depthxr_host_mock_runtime_exit
-    PROPERTIES RESOURCE_LOCK depthxr_host
-)

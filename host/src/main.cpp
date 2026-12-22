@@ -203,7 +203,7 @@ void print_usage() {
         "  --minimized              Start console window minimized without stealing focus from the game\n"
         "  --eager-session          Acquire OpenXR immediately on startup instead of on-demand when a game starts\n"
         "  --no-pose-feedback       Disable head micro-parallax pose feedback to the game add-on\n"
-        "  --no-register            Do not record this exe in HKCU\\Software\\DepthXR\\HostPath (for tests)\n"
+        "  --no-register            Leave HKCU\\Software\\DepthXR\\HostPath and the global hotkey alone (for tests)\n"
         "  --expect-runtime <text>  Start only if the OpenXR runtime manifest in use has <text> in its path (for tests)\n"
         "  --dump-dir <dir>         Optional directory for diagnostic frame dumps\n"
         "  --exit-after-frames <N>        Submit N frames to the runtime and exit cleanly (needs --eager-session without a game)\n"
@@ -417,7 +417,8 @@ int main(int argc, char** argv) {
         register_host_exe_path_in_registry();
     }
 
-    HANDLE single_instance_mtx = CreateMutexW(nullptr, FALSE, depthxr::kHostSingleInstanceMutexName);
+    const std::wstring mutex_name = depthxr::instance_object_name(depthxr::kHostSingleInstanceMutexName);
+    HANDLE single_instance_mtx = CreateMutexW(nullptr, FALSE, mutex_name.c_str());
     const DWORD mutex_err = GetLastError();
     // An elevated host owns a mutex a normal host may not open, which is still another instance.
     if (!single_instance_mtx && mutex_err == ERROR_ACCESS_DENIED) {
@@ -438,11 +439,13 @@ int main(int argc, char** argv) {
 
     constexpr int kHotkeyReconnectId = 1;
     bool global_hotkey_ok = false;
-    if (ctrl_alt_types_a_character('V')) {
-        std::printf("[DepthXRHost] Ctrl+Alt+V types a character on the active keyboard layout, so the global Return-to-3D hotkey is off. Use [C] here or F12 in the game.\n");
-    } else {
-        global_hotkey_ok = (RegisterHotKey(nullptr, kHotkeyReconnectId,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'V') != FALSE);
+    if (!no_register) {
+        if (ctrl_alt_types_a_character('V')) {
+            std::printf("[DepthXRHost] Ctrl+Alt+V types a character on the active keyboard layout, so the global Return-to-3D hotkey is off. Use [C] here or F12 in the game.\n");
+        } else {
+            global_hotkey_ok = (RegisterHotKey(nullptr, kHotkeyReconnectId,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'V') != FALSE);
+        }
     }
 
     if (start_minimized) {
