@@ -1,5 +1,7 @@
 #include "ipc_consumer.hpp"
 
+#include <depthxr/gpu_sync.hpp>
+
 #include <dxgi1_4.h>
 
 #include <algorithm>
@@ -118,6 +120,7 @@ void IpcConsumer::release_device() {
 }
 
 void IpcConsumer::release_shared_resources() {
+    if (shared_left_[0]) finish_gpu_work(context_.Get());
     for (uint32_t i = 0; i < kRingSlots; ++i) {
         shared_left_[i].Reset();
         shared_right_[i].Reset();
@@ -192,6 +195,7 @@ bool IpcConsumer::open_shared_resources(
     D3D11_TEXTURE2D_DESC desc{};
     left[0]->GetDesc(&desc);
 
+    release_shared_resources();
     for (uint32_t i = 0; i < kRingSlots; ++i) {
         shared_left_[i] = left[i];
         shared_right_[i] = right[i];

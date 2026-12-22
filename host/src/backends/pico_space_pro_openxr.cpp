@@ -1,5 +1,6 @@
 #include "pico_space_pro_openxr.hpp"
 
+#include <depthxr/gpu_sync.hpp>
 #include <depthxr/ipc_protocol.hpp>
 
 #include <d3dcompiler.h>
@@ -719,6 +720,7 @@ bool PicoSpaceProOpenXRBackend::ensure_swapchains(uint32_t width, uint32_t heigh
 
 void PicoSpaceProOpenXRBackend::destroy_swapchains() {
     if (left_sc_.handle != XR_NULL_HANDLE) {
+        finish_gpu_work(d3d11_context_.Get());
         xrDestroySwapchain(left_sc_.handle);
         left_sc_.handle = XR_NULL_HANDLE;
     }

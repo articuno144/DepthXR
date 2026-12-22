@@ -201,6 +201,7 @@ The host loads the DLL by its full path and says so when it registers no new bac
 - look for a runtime without starting a session (`probe_runtime`)
 - check the GPU and feature level the runtime requires before the session is created (`XR_KHR_D3D11_enable`)
 - create the swapchains again when the game changes its resolution
+- wait for the GPU before the swapchains are destroyed, as OpenXR requires (`finish_gpu_work` in `gpu_sync.hpp`)
 - submit `XrCompositionLayerQuad` and `XR_KHR_composition_layer_cylinder` layers for each eye
 - take the head offset, the IPD and the direction for a recenter from `xrLocateViews`
 - tell a lost session from one the player ended

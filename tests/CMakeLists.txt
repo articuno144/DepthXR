@@ -214,6 +214,17 @@ set_tests_properties(depthxr_host_eye_image_next_game PROPERTIES
     SKIP_REGULAR_EXPRESSION "an elevated process ignores XR_RUNTIME_JSON"
 )
 
+# These five end a session that has shown a picture. OpenXR forbids destroying a swapchain while
+# the GPU still works on its images, and the mock says so when the host does it.
+set_property(TEST
+    depthxr_host_eye_image
+    depthxr_host_eye_image_wait_failure
+    depthxr_host_eye_image_release_failure
+    depthxr_host_eye_image_headset_left
+    depthxr_host_eye_image_next_game
+    APPEND PROPERTY FAIL_REGULAR_EXPRESSION "GPU still works on its images"
+)
+
 # 5. One case per scripted mock failure, each looking for the line the host prints for it. The
 # host keeps running after every one of them, so the last arguments say when a run ends.
 function(depthxr_add_mock_failure_test name mock_switch expected_line)

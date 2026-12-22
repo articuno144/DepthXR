@@ -6,7 +6,8 @@
 // It also rejects what a conformant runtime rejects: extensions it does not list, swapchain
 // formats it does not list, frame and swapchain-image calls out of order or with the session
 // not running, cylinder layers without the cylinder extension, and xrBeginSession or
-// xrEndSession in the wrong session state.
+// xrEndSession in the wrong session state. OpenXR also forbids destroying a swapchain while the
+// GPU still works on its images. That gets a line on stderr.
 //
 // Environment switches, all off unless set, each reproducing a condition that otherwise needs
 // real hardware:
@@ -69,6 +70,7 @@ struct MockSwapchain {
     uint32_t height = 0;
     DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
     std::vector<ComPtr<ID3D11Texture2D>> images;
+    ComPtr<ID3D11Query> last_use;
     uint32_t next_index = 0;
     uint32_t last_released_index = 0;
     bool image_acquired = false;
@@ -566,6 +568,10 @@ XrResult XRAPI_CALL mock_xrCreateSwapchain(XrSession, const XrSwapchainCreateInf
         }
         sc.images.push_back(tex);
     }
+    const D3D11_QUERY_DESC qd{ D3D11_QUERY_EVENT, 0 };
+    if (FAILED(g_mock.d3d11_device->CreateQuery(&qd, &sc.last_use))) {
+        return XR_ERROR_RUNTIME_FAILURE;
+    }
 
     const uint64_t h = g_mock.next_handle++;
     g_mock.swapchains[h] = std::move(sc);
@@ -575,7 +581,12 @@ XrResult XRAPI_CALL mock_xrCreateSwapchain(XrSession, const XrSwapchainCreateInf
 
 XrResult XRAPI_CALL mock_xrDestroySwapchain(XrSwapchain sc) {
     std::lock_guard<std::mutex> lock(g_mock.mutex);
-    g_mock.swapchains.erase(reinterpret_cast<uintptr_t>(sc));
+    const auto it = g_mock.swapchains.find(reinterpret_cast<uintptr_t>(sc));
+    if (it == g_mock.swapchains.end()) return XR_ERROR_HANDLE_INVALID;
+    if (g_mock.d3d11_context->GetData(it->second.last_use.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_FALSE) {
+        std::fprintf(stderr, "[MockOpenXR] xrDestroySwapchain while the GPU still works on its images\n");
+    }
+    g_mock.swapchains.erase(it);
     return XR_SUCCESS;
 }
 
@@ -635,6 +646,7 @@ XrResult XRAPI_CALL mock_xrReleaseSwapchainImage(XrSwapchain sc_h, const XrSwapc
         std::fprintf(stderr, "[MockOpenXR] xrReleaseSwapchainImage without a waited acquire\n");
         return XR_ERROR_CALL_ORDER_INVALID;
     }
+    g_mock.d3d11_context->End(it->second.last_use.Get());
     g_mock.image_releases += 1;
     if (g_mock.fail_release_after != 0 && g_mock.image_releases == g_mock.fail_release_after) {
         std::fprintf(stderr, "[MockOpenXR] scripted xrReleaseSwapchainImage failure, image stays acquired\n");

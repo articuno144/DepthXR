@@ -23,7 +23,7 @@ This report has two parts. The automated tests (section 2) were run on **DepthXR
 `ctest --test-dir build --output-on-failure -j 8` runs 18 cases:
 
 - **Core suite (`depthxr_tests.exe`), on the GPU and on the software rasterizer**. Settings and profile files, sharing of textures and fences from D3D11 and D3D12 to the host's D3D11 device, every shader pass on synthetic scenes with known answers (shift, edges, HUD, holes, viewport, bright colours), and the depth aligner on related and unrelated pictures.
-- **Host with the mock runtime**. The host shows the exact eye images a test process publishes, and it ends or recovers as intended when the runtime loses the session or the instance, ends the session, refuses frames, fails an image wait or release, offers no fitting swapchain format, has no cylinder layers, or needs another GPU. Further cases cover a headset that refuses, a player who leaves from inside the headset, and a game that starts right after another.
+- **Host with the mock runtime**. The host shows the exact eye images a test process publishes, and it ends or recovers as intended when the runtime loses the session or the instance, ends the session, refuses frames, fails an image wait or release, offers no fitting swapchain format, has no cylinder layers, or needs another GPU. Further cases cover a headset that refuses, a player who leaves from inside the headset, and a game that starts right after another. Every case that ends a session with a picture also checks that no swapchain is destroyed while the GPU still copies into it.
 
 `depthxr_tests.exe --software-adapter` and the check that a test host refuses a real runtime also run in CI on every push, because they need no GPU.
 

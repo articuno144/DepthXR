@@ -137,6 +137,7 @@ Two 4K RGBA8 textures are 66 MB per frame, which makes 6 GB/s at 90 FPS. DepthXR
 - Creates its D3D11 device on the adapter with the game's `LUID` and duplicates the handles out of the game process. That needs no administrator rights unless the game runs with them.
 - Takes the newest frame the fence reports as finished and never waits for the game. Without a fence it shows the frame before the newest.
 - Runs at `HIGH_PRIORITY_CLASS` and asks for GPU thread priority 7, so a game that fills the GPU queue does not hold up the copy into the headset's swapchain.
+- Waits until the GPU has finished its copies before it lets go of the game's textures or destroys the headset's swapchains (`common/include/depthxr/gpu_sync.hpp`).
 - Counts a game as alive while its process exists. A game that stops presenting for a while, for example during loading, keeps its host.
 
 ---
