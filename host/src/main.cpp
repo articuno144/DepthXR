@@ -675,6 +675,9 @@ int main(int argc, char** argv) {
                     std::chrono::duration<double>(now_tp - *last_failure_tp).count() >= retry_gap_sec;
                 if (retry_ready) {
                     if (failed_attempts == 0) {
+                        depthxr::HeadsetTelemetry connecting_t{};
+                        connecting_t.status_message = "Connecting to " + backend->display_name() + "...";
+                        consumer.publish_host_telemetry(backend->display_name(), connecting_t);
                         std::printf("[DepthXRHost] Detected game %s (%ux%u) -> connecting to %s...\n",
                             has_frame ? game.game_exe.c_str() : "(standby)",
                             frame.width, frame.height,

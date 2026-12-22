@@ -66,7 +66,8 @@ void draw_depthxr_overlay(AddonUiState& state) {
     } else if (state.unresponsive_host_running) {
         ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f),
             "[HOST NOT ANSWERING] A DepthXRHost.exe is running but does not answer.");
-        ImGui::TextWrapped("If this does not clear within a few seconds, that host comes from another DepthXR release. "
+        ImGui::TextWrapped("It may be waiting for the headset runtime to start. If this is still here after a minute, "
+                           "the host is stuck or comes from another DepthXR release. "
                            "Close it, then press F12 to start the one that belongs to this add-on.");
     } else {
         ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "[HOST OFFLINE] %s", host_status.c_str());
