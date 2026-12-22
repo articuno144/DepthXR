@@ -34,7 +34,7 @@ Host
 - A game that shows no frame for a while, for example during loading, keeps its host.
 - A second program with the add-on no longer disturbs the game that is streaming.
 - A game that starts right after another one gets 3D.
-- The host waits for the GPU before it lets go of the game's textures and the headset's swapchains. Before, the NVIDIA driver could reset the GPU when the host ended beside a Direct3D 12 game, which stopped everything on the screen for some seconds.
+- The host waits for the GPU before it lets go of the game's textures and the headset's swapchains. Before, the NVIDIA driver could reset the GPU when the host ended beside a Direct3D 12 game, and Direct3D 12 programs then stood still for some seconds.
 - A lost OpenXR session or instance comes back without help. The waits between attempts grow from 1.5 to 30 seconds, so the headset does not flicker in and out of 3D.
 - After you leave 3D from inside the headset the host stays out until you ask for it (`F12`, `Ctrl+Alt+V`, `C` in its window) or start another game.
 - The curved screen checkbox in the game works without `--curved-screen`, and the curved screen has the width you set.
