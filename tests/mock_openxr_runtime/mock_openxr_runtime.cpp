@@ -51,12 +51,15 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
 
 namespace {
+
+constexpr std::chrono::nanoseconds kRefreshPeriod{ 11'111'111 }; // 90 Hz (PICO Space Pro)
 
 struct MockSwapchain {
     uint32_t width = 0;
@@ -83,6 +86,7 @@ struct MockState {
     XrSessionState session_state = XR_SESSION_STATE_UNKNOWN;
     bool frame_waited = false;
     bool frame_begun = false;
+    std::chrono::steady_clock::time_point last_refresh_tp;
 
     // Scripted conditions a real headset produces and this runtime cannot, enabled per run
     // through the DEPTHXR_MOCK_* environment variables.
@@ -629,15 +633,17 @@ XrResult XRAPI_CALL mock_xrReleaseSwapchainImage(XrSwapchain sc_h, const XrSwapc
 }
 
 XrResult XRAPI_CALL mock_xrWaitFrame(XrSession, const XrFrameWaitInfo*, XrFrameState* fs) {
-    std::lock_guard<std::mutex> lock(g_mock.mutex);
+    std::unique_lock<std::mutex> lock(g_mock.mutex);
     if (!fs) return XR_ERROR_VALIDATION_FAILURE;
     if (!g_mock.session_running) return XR_ERROR_SESSION_NOT_RUNNING;
-    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-    fs->predictedDisplayTime = now_ns + 11111111LL;
-    fs->predictedDisplayPeriod = 11111111LL; // 90 Hz (PICO Space Pro)
+    const auto refresh_tp = std::max(g_mock.last_refresh_tp + kRefreshPeriod, std::chrono::steady_clock::now());
+    g_mock.last_refresh_tp = refresh_tp;
+    fs->predictedDisplayTime = std::chrono::nanoseconds((refresh_tp + kRefreshPeriod).time_since_epoch()).count();
+    fs->predictedDisplayPeriod = kRefreshPeriod.count();
     fs->shouldRender = XR_TRUE;
     g_mock.frame_waited = true;
+    lock.unlock();
+    std::this_thread::sleep_until(refresh_tp);
     return XR_SUCCESS;
 }
 

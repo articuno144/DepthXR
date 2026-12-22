@@ -81,7 +81,7 @@ add_test(NAME depthxr_host_mock_openxr_smoke
         --eager-session
         --no-register
         --expect-runtime depthxr_mock_openxr
-        --exit-after-frames 200
+        --exit-after-frames 90
         --timeout-sec 30
 )
 set_tests_properties(depthxr_host_mock_openxr_smoke PROPERTIES
@@ -101,7 +101,7 @@ add_test(NAME depthxr_host_mock_openxr_addon_options
         --eager-session
         --no-register
         --expect-runtime depthxr_mock_openxr
-        --exit-after-frames 200
+        --exit-after-frames 90
         --timeout-sec 30
 )
 set_tests_properties(depthxr_host_mock_openxr_addon_options PROPERTIES
@@ -195,7 +195,7 @@ set_tests_properties(depthxr_host_eye_image_headset_left PROPERTIES
 )
 
 # 5. One case per scripted mock failure, each looking for the line the host prints for it. The
-# host keeps running after every one of them, so each case ends at its own --timeout-sec.
+# host keeps running after every one of them, so the last arguments say when a run ends.
 function(depthxr_add_mock_failure_test name mock_switch expected_line)
     add_test(NAME ${name}
         COMMAND "$<TARGET_FILE:DepthXRHost>"
@@ -203,7 +203,7 @@ function(depthxr_add_mock_failure_test name mock_switch expected_line)
             --eager-session
             --no-register
             --expect-runtime depthxr_mock_openxr
-            --timeout-sec 8
+            ${ARGN}
     )
     set_tests_properties(${name} PROPERTIES
         LABELS gpu
@@ -215,21 +215,29 @@ function(depthxr_add_mock_failure_test name mock_switch expected_line)
 endfunction()
 
 depthxr_add_mock_failure_test(depthxr_host_mock_no_rgba8
-    "DEPTHXR_MOCK_NO_RGBA8=1" "offers no R8G8B8A8 swapchain format")
-depthxr_add_mock_failure_test(depthxr_host_mock_no_cylinder
-    "DEPTHXR_MOCK_NO_CYLINDER=1" "runtime has no cylinder layer")
+    "DEPTHXR_MOCK_NO_RGBA8=1" "offers no R8G8B8A8 swapchain format"
+    --timeout-sec 2)
 depthxr_add_mock_failure_test(depthxr_host_mock_foreign_luid
-    "DEPTHXR_MOCK_FOREIGN_LUID=1" "Headset runtime requires GPU")
-depthxr_add_mock_failure_test(depthxr_host_mock_session_loss
-    "DEPTHXR_MOCK_LOSE_SESSION_AFTER=20" "OpenXR session loss pending.*Backend '[^']*' initialized")
-depthxr_add_mock_failure_test(depthxr_host_mock_instance_loss
-    "DEPTHXR_MOCK_LOSE_INSTANCE_AFTER=20" "OpenXR instance loss pending.*Backend '[^']*' initialized")
-depthxr_add_mock_failure_test(depthxr_host_mock_runtime_exit
-    "DEPTHXR_MOCK_EXIT_AFTER=20" "Waiting for Return-to-3D")
+    "DEPTHXR_MOCK_FOREIGN_LUID=1" "Headset runtime requires GPU"
+    --timeout-sec 2)
+depthxr_add_mock_failure_test(depthxr_host_mock_no_cylinder
+    "DEPTHXR_MOCK_NO_CYLINDER=1" "runtime has no cylinder layer.*Reached target frames"
+    --exit-after-frames 30 --timeout-sec 30)
 
-# A lost session or instance may be created again, and the two loss cases pass only once the
-# host has done that. EXITING is the user leaving from inside the headset, and OpenXR asks an
-# application not to start again by itself after it.
+# A lost session or instance may be created again. The mock takes every one away after 20
+# frames, so 30 frames need a second one.
+depthxr_add_mock_failure_test(depthxr_host_mock_session_loss
+    "DEPTHXR_MOCK_LOSE_SESSION_AFTER=20" "OpenXR session loss pending.*Reached target frames"
+    --exit-after-frames 30 --timeout-sec 30)
+depthxr_add_mock_failure_test(depthxr_host_mock_instance_loss
+    "DEPTHXR_MOCK_LOSE_INSTANCE_AFTER=20" "OpenXR instance loss pending.*Reached target frames"
+    --exit-after-frames 30 --timeout-sec 30)
+
+# EXITING is the user leaving from inside the headset, and OpenXR asks an application not to
+# start again by itself after it. A host that did would be back 1.5 s after the exit.
+depthxr_add_mock_failure_test(depthxr_host_mock_runtime_exit
+    "DEPTHXR_MOCK_EXIT_AFTER=20" "Waiting for Return-to-3D"
+    --timeout-sec 4)
 set_tests_properties(depthxr_host_mock_runtime_exit PROPERTIES
     FAIL_REGULAR_EXPRESSION "runtime ended the session.*Backend '[^']*' initialized")
 

@@ -61,8 +61,8 @@ constexpr uint32_t kRefusedRunSeconds = 7;
 constexpr DWORD kHostExitTimeout = 4;
 // The mock ends the session after the first number of frames, so the host reaches the second
 // one only in a second session.
-constexpr uint64_t kFramesBeforeLeaving = 20000;
-constexpr uint64_t kFramesToReach = 30000;
+constexpr uint64_t kFramesBeforeLeaving = 60;
+constexpr uint64_t kFramesToReach = 90;
 // Twice the time after which a host that does not stay out connects again.
 constexpr auto kStayOutTime = std::chrono::seconds(3);
 
