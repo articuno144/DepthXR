@@ -115,7 +115,8 @@ void test_profile_store() {
     EXPECT_TRUE(ProfileStore::load(file, loaded).status == ProfileLoad::Status::NotJson && loaded == StereoSettings{},
         "A profile with a syntax error reports NotJson and changes nothing");
 
-    fs::remove_all(dir);
+    std::error_code leftovers;
+    fs::remove_all(dir, leftovers);
 }
 
 void test_headset_profile_and_extensibility() {
@@ -125,7 +126,7 @@ void test_headset_profile_and_extensibility() {
 
     // Verify JSON serialization round-trip
     const auto j = depthxr::headset_profile_to_json(pico);
-    const std::string tmp_json = "test_pico_profile.json";
+    const std::string tmp_json = "test_pico_profile_" + std::to_string(GetCurrentProcessId()) + ".json";
     {
         std::ofstream ofs(tmp_json);
         ofs << j.dump(2);
@@ -143,7 +144,7 @@ void test_headset_profile_and_extensibility() {
     partial.id = "desktop_diagnostic";
     partial.display_name = "Desktop Diagnostic Sink";
     partial.caps.preferred_refresh_hz = 72.0f;
-    const std::string partial_path = "test_partial_profile.json";
+    const std::string partial_path = "test_partial_profile_" + std::to_string(GetCurrentProcessId()) + ".json";
     {
         std::ofstream ofs(partial_path);
         ofs << R"({ "capabilities": { "per_eye_width": 1600, "per_eye_height": 1400 } })";
