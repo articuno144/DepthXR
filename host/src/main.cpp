@@ -133,7 +133,7 @@ std::wstring utf8_to_wide(const std::string& text) {
     return out;
 }
 
-bool load_external_plugin(const std::string& dll_path) {
+void load_external_plugin(const std::string& dll_path) {
     // A bare file name would send LoadLibrary hunting through the system directories and PATH, so
     // the name is resolved against the working directory first and the module is loaded by full
     // path. LOAD_WITH_ALTERED_SEARCH_PATH then resolves the plugin's own dependencies next to it
@@ -144,14 +144,14 @@ bool load_external_plugin(const std::string& dll_path) {
     if (full_len == 0 || full_len >= MAX_PATH) {
         std::fprintf(stderr, "[DepthXRHost] Cannot resolve the path of backend plugin '%s' (err=%lu)\n",
             dll_path.c_str(), GetLastError());
-        return false;
+        return;
     }
 
     HMODULE mod = LoadLibraryExW(full_path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!mod) {
         std::fprintf(stderr, "[DepthXRHost] Failed to load external backend plugin: %s (err=%lu)\n",
             dll_path.c_str(), GetLastError());
-        return false;
+        return;
     }
     auto fn = reinterpret_cast<depthxr::RegisterExternalBackendsFn>(
         GetProcAddress(mod, "depthxr_register_backends_v1"));
@@ -159,7 +159,7 @@ bool load_external_plugin(const std::string& dll_path) {
         std::fprintf(stderr, "[DepthXRHost] Plugin %s missing exported symbol depthxr_register_backends_v1\n",
             dll_path.c_str());
         FreeLibrary(mod);
-        return false;
+        return;
     }
 
     auto& registry = depthxr::HeadsetBackendRegistry::instance();
@@ -171,11 +171,10 @@ bool load_external_plugin(const std::string& dll_path) {
         // there, and unloading it would leave that factory pointing into freed code.
         std::fprintf(stderr, "[DepthXRHost] Plugin %s registered no new backend, probably because it wants a plugin API other than v%u.\n",
             dll_path.c_str(), depthxr::kHeadsetPluginApiVersion);
-        return false;
+        return;
     }
     std::printf("[DepthXRHost] Loaded external headset plugin: %s (%zu backend(s))\n",
         dll_path.c_str(), after - before);
-    return true;
 }
 
 void print_usage() {
@@ -206,7 +205,7 @@ void print_usage() {
         "  --no-register            Leave HKCU\\Software\\DepthXR\\HostPath and the global hotkey alone (for tests)\n"
         "  --expect-runtime <text>  Start only if the OpenXR runtime manifest in use has <text> in its path (for tests)\n"
         "  --dump-dir <dir>         Optional directory for diagnostic frame dumps\n"
-        "  --exit-after-frames <N>        Submit N frames to the runtime and exit cleanly (needs --eager-session without a game)\n"
+        "  --exit-after-frames <N>        Submit N frames to the runtime and exit cleanly (add --eager-session to run without a game)\n"
         "  --exit-after-depth-frames <N>  Submit N game frames with an active 3D depth buffer and exit cleanly\n"
         "  --timeout-sec <S>              Exit with code 4 after S seconds, whatever the host is doing (0 = never)\n"
         "  --help                   Show this help message\n"
@@ -240,6 +239,7 @@ int main(int argc, char** argv) {
     bool eager_session = false;
     bool no_register = false;
     std::string expected_runtime;
+    std::vector<std::string> plugin_paths;
     depthxr::BackendInitConfig init_cfg;
     std::string profile_json_path;
     uint64_t exit_after_frames = 0;
@@ -253,7 +253,7 @@ int main(int argc, char** argv) {
         const char* value = nullptr;
 
         auto take_value = [&]() {
-            if (i + 1 >= argc) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
                 report_bad_argument(arg, "Missing value for option");
                 return false;
             }
@@ -280,7 +280,7 @@ int main(int argc, char** argv) {
         auto take_count = [&](uint64_t& out) {
             if (!take_value()) return false;
             const std::string digits = value;
-            if (digits.empty() || digits.find_first_not_of("0123456789") != std::string::npos) {
+            if (digits.find_first_not_of("0123456789") != std::string::npos) {
                 report_bad_argument(arg + " " + value, "Invalid value for option");
                 return false;
             }
@@ -303,7 +303,7 @@ int main(int argc, char** argv) {
             profile_json_path = value;
         } else if (arg == "--plugin") {
             if (!take_value()) return kExitUsage;
-            load_external_plugin(value);
+            plugin_paths.push_back(value);
         } else if (arg == "--flat-screen") {
             init_cfg.prefer_curved_cylinder = false;
         } else if (arg == "--curved-screen") {
@@ -367,6 +367,10 @@ int main(int argc, char** argv) {
                 env_ignored ? ", because an elevated process ignores XR_RUNTIME_JSON" : "");
             return kExitWrongRuntime;
         }
+    }
+
+    for (const auto& path : plugin_paths) {
+        load_external_plugin(path);
     }
 
     auto& reg = depthxr::HeadsetBackendRegistry::instance();
