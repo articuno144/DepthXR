@@ -497,14 +497,15 @@ int main(int argc, char** argv) {
     const std::string standby_hint = "Standby - launch any DepthXR game to enter 3D automatically";
     // The one of the two that was published last, empty while a game streams.
     std::string standby_text;
-    int consecutive_init_failures = 0;
+    // Sessions in a row that failed before they showed what there was to show.
+    int failed_attempts = 0;
+    std::optional<std::chrono::steady_clock::time_point> last_failure_tp;
     uint64_t submitted_xr_frames = 0;
     uint64_t submitted_frames = 0;
     uint64_t submitted_depth_frames = 0;
     uint64_t last_seen_frame_idx = 0;
     auto start_tp = std::chrono::steady_clock::now();
     auto last_log_tp = start_tp;
-    std::optional<std::chrono::steady_clock::time_point> last_retry_tp;
     auto last_frame_tp = start_tp;
 
     float live_width_delta_m = 0.0f;
@@ -603,8 +604,8 @@ int main(int argc, char** argv) {
                 backend_initialized = false;
                 logged_live_banner = false;
             }
-            last_retry_tp.reset();
-            consecutive_init_failures = 0;
+            failed_attempts = 0;
+            last_failure_tp.reset();
             waiting_for_return_request = false;
         }
         const uint32_t producer_pid = consumer.live_producer_pid();
@@ -669,12 +670,11 @@ int main(int argc, char** argv) {
         if (!backend_initialized && !waiting_for_return_request) {
             if (has_frame || (eager_session && consumer.ensure_default_device())) {
                 const double retry_gap_sec = std::min(30.0,
-                    1.5 * static_cast<double>(1 << std::min(consecutive_init_failures, 5)));
-                const bool retry_ready = !last_retry_tp.has_value() ||
-                    std::chrono::duration<double>(now_tp - *last_retry_tp).count() >= retry_gap_sec;
+                    1.5 * static_cast<double>(1 << std::clamp(failed_attempts - 1, 0, 5)));
+                const bool retry_ready = !last_failure_tp.has_value() ||
+                    std::chrono::duration<double>(now_tp - *last_failure_tp).count() >= retry_gap_sec;
                 if (retry_ready) {
-                    last_retry_tp = now_tp;
-                    if (consecutive_init_failures == 0) {
+                    if (failed_attempts == 0) {
                         std::printf("[DepthXRHost] Detected game %s (%ux%u) -> connecting to %s...\n",
                             has_frame ? game.game_exe.c_str() : "(standby)",
                             frame.width, frame.height,
@@ -684,23 +684,20 @@ int main(int argc, char** argv) {
                     std::string err;
                     if (backend->initialize(consumer.d3d11_device(), consumer.d3d11_context(), init_cfg, err)) {
                         backend_initialized = true;
-                        consecutive_init_failures = 0;
                         std::printf("[DepthXRHost] Backend '%s' initialized!\n", backend->display_name().c_str());
                         std::fflush(stdout);
                     } else {
-                        consecutive_init_failures += 1;
+                        failed_attempts += 1;
+                        last_failure_tp = std::chrono::steady_clock::now();
                         depthxr::HeadsetTelemetry t{};
                         t.connected = false;
                         t.status_message = err;
                         consumer.publish_host_telemetry(backend->display_name(), t);
-                        if (consecutive_init_failures == 1 || std::chrono::duration<double>(now_tp - last_log_tp).count() >= 4.0) {
-                            last_log_tp = now_tp;
-                            std::printf("[DepthXRHost] Waiting for headset runtime: %s\n", err.c_str());
-                            if (consecutive_init_failures >= 3 && err.find("xrCreateInstance") != std::string::npos) {
-                                std::printf("[DepthXRHost] Tip: Check PICO Connect is connected. If SteamVR froze, run tools\\Reset_VR_Runtime.bat\n");
-                            }
-                            std::fflush(stdout);
+                        std::printf("[DepthXRHost] Waiting for headset runtime: %s\n", err.c_str());
+                        if (failed_attempts >= 3 && err.find("xrCreateInstance") != std::string::npos) {
+                            std::printf("[DepthXRHost] Tip: Check PICO Connect is connected. If SteamVR froze, run tools\\Reset_VR_Runtime.bat\n");
                         }
+                        std::fflush(stdout);
                     }
                 }
             }
@@ -738,6 +735,7 @@ int main(int argc, char** argv) {
                     effective_flip_x = telemetry.effective_flip_x;
                     effective_flip_y = telemetry.effective_flip_y;
                     submitted_xr_frames += 1;
+                    if (!has_frame || telemetry.presented_game_image) failed_attempts = 0;
                 }
                 if (is_new_game_frame && telemetry.presented_game_image) {
                     last_seen_frame_idx = frame.frame_index;
@@ -784,7 +782,6 @@ int main(int argc, char** argv) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 }
             } else {
-                last_retry_tp = now_tp;
                 waiting_for_return_request = telemetry.reconnect_only_on_request;
                 depthxr::HeadsetTelemetry failed_t{};
                 failed_t.status_message = waiting_for_return_request ? return_hint : telemetry.status_message;
@@ -794,6 +791,7 @@ int main(int argc, char** argv) {
                         telemetry.status_message.c_str(), global_hotkey_ok ? ", Ctrl+Alt+V" : "");
                     std::fflush(stdout);
                 } else {
+                    failed_attempts += 1;
                     std::fprintf(stderr, "[DepthXRHost] submit_stereo_frame failed (%s) -> resetting backend.\n",
                         telemetry.status_message.c_str());
                     std::fflush(stderr);
@@ -801,6 +799,7 @@ int main(int argc, char** argv) {
                 backend->shutdown();
                 backend_initialized = false;
                 logged_live_banner = false;
+                last_failure_tp = std::chrono::steady_clock::now();
             }
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(16));

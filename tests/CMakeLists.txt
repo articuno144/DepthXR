@@ -239,6 +239,14 @@ depthxr_add_mock_failure_test(depthxr_host_mock_instance_loss
     "DEPTHXR_MOCK_LOSE_INSTANCE_AFTER=20" "OpenXR instance loss pending.*Reached target frames"
     --exit-after-frames 30 --timeout-sec 30)
 
+# A session that fails before it showed anything is tried again after 1.5 s, 3 s, 6 s and so on.
+# At an even 1.5 s the headset would go in and out of 3D four times within this run.
+depthxr_add_mock_failure_test(depthxr_host_mock_frames_refused
+    "DEPTHXR_MOCK_REFUSE_FRAMES=1" "xrEndFrame failed"
+    --timeout-sec 6)
+set_tests_properties(depthxr_host_mock_frames_refused PROPERTIES
+    FAIL_REGULAR_EXPRESSION "resetting backend.*resetting backend.*resetting backend.*resetting backend")
+
 # EXITING is the user leaving from inside the headset, and OpenXR asks an application not to
 # start again by itself after it. A host that did would be back 1.5 s after the exit.
 depthxr_add_mock_failure_test(depthxr_host_mock_runtime_exit

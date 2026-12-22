@@ -18,6 +18,7 @@
 //   DEPTHXR_MOCK_FOREIGN_LUID=1           require an adapter LUID no adapter has, and feature level 12_1
 //   DEPTHXR_MOCK_FAIL_WAIT_AFTER=<N>      fail the Nth xrWaitSwapchainImage, leaving its image acquired
 //   DEPTHXR_MOCK_FAIL_RELEASE_AFTER=<N>   fail the Nth xrReleaseSwapchainImage, leaving its image acquired
+//   DEPTHXR_MOCK_REFUSE_FRAMES=1          fail every xrEndFrame
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -704,6 +705,7 @@ XrResult XRAPI_CALL mock_xrEndFrame(XrSession, const XrFrameEndInfo* fei) {
     }
     if (fei->layerCount > 0 && !fei->layers) return XR_ERROR_VALIDATION_FAILURE;
     g_mock.frame_begun = false;
+    if (env_flag("DEPTHXR_MOCK_REFUSE_FRAMES")) return XR_ERROR_RUNTIME_FAILURE;
 
     g_mock.frames_ended += 1;
     if (g_mock.lose_session_after != 0 && g_mock.frames_ended == g_mock.lose_session_after) {
