@@ -55,7 +55,9 @@ void test_profile_store() {
     depthxr::sanitize(defaults);
     EXPECT_TRUE(defaults == StereoSettings{}, "Default settings lie inside their own limits");
 
-    const fs::path dir = fs::temp_directory_path() / L"DepthXR 测试 游戏 тест";
+    // The GPU run and the software rasterizer run of this suite may overlap.
+    const fs::path dir = fs::temp_directory_path() /
+        (L"DepthXR 测试 游戏 тест " + std::to_wstring(GetCurrentProcessId()));
     fs::remove_all(dir);
     fs::create_directories(dir);
     const fs::path file = dir / L"DepthXR.json";
