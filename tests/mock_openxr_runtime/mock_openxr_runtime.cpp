@@ -17,6 +17,7 @@
 //   DEPTHXR_MOCK_NO_CYLINDER=1            do not list XR_KHR_composition_layer_cylinder
 //   DEPTHXR_MOCK_FOREIGN_LUID=1           require an adapter LUID no adapter has, and feature level 12_1
 //   DEPTHXR_MOCK_FAIL_WAIT_AFTER=<N>      fail the Nth xrWaitSwapchainImage, leaving its image acquired
+//   DEPTHXR_MOCK_FAIL_RELEASE_AFTER=<N>   fail the Nth xrReleaseSwapchainImage, leaving its image acquired
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -96,7 +97,9 @@ struct MockState {
     uint64_t lose_instance_after = 0;
     uint64_t exit_after = 0;
     uint64_t fail_wait_after = 0;
+    uint64_t fail_release_after = 0;
     uint64_t image_waits = 0;
+    uint64_t image_releases = 0;
 
     ComPtr<ID3D11Device> d3d11_device;
     ComPtr<ID3D11DeviceContext> d3d11_context;
@@ -278,7 +281,9 @@ XrResult XRAPI_CALL mock_xrCreateInstance(const XrInstanceCreateInfo* info, XrIn
     g_mock.lose_instance_after = env_count("DEPTHXR_MOCK_LOSE_INSTANCE_AFTER");
     g_mock.exit_after = env_count("DEPTHXR_MOCK_EXIT_AFTER");
     g_mock.fail_wait_after = env_count("DEPTHXR_MOCK_FAIL_WAIT_AFTER");
+    g_mock.fail_release_after = env_count("DEPTHXR_MOCK_FAIL_RELEASE_AFTER");
     g_mock.image_waits = 0;
+    g_mock.image_releases = 0;
     g_mock.frames_ended = 0;
     g_mock.stereo_quad_frames = 0;
     g_mock.stereo_cylinder_frames = 0;
@@ -625,6 +630,11 @@ XrResult XRAPI_CALL mock_xrReleaseSwapchainImage(XrSwapchain sc_h, const XrSwapc
     if (!it->second.image_acquired || !it->second.image_waited) {
         std::fprintf(stderr, "[MockOpenXR] xrReleaseSwapchainImage without a waited acquire\n");
         return XR_ERROR_CALL_ORDER_INVALID;
+    }
+    g_mock.image_releases += 1;
+    if (g_mock.fail_release_after != 0 && g_mock.image_releases == g_mock.fail_release_after) {
+        std::fprintf(stderr, "[MockOpenXR] scripted xrReleaseSwapchainImage failure, image stays acquired\n");
+        return XR_ERROR_RUNTIME_FAILURE;
     }
     it->second.last_released_index = (it->second.next_index - 1) % static_cast<uint32_t>(it->second.images.size());
     it->second.image_acquired = false;

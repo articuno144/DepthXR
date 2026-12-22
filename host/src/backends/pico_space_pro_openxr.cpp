@@ -833,9 +833,9 @@ bool PicoSpaceProOpenXRBackend::copy_into_swapchain(EyeSwapchain& sc, ID3D11Text
 
     XrSwapchainImageWaitInfo wi{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
     wi.timeout = XR_INFINITE_DURATION;
+    // After a failed wait or release the image stays acquired and only xrDestroySwapchain gives it
+    // back, so both eye swapchains go and the next frame with eye textures creates them again.
     if (XR_FAILED(xrWaitSwapchainImage(sc.handle, &wi))) {
-        // The image stays acquired and only xrDestroySwapchain gives it back, so both eye
-        // swapchains go and the next frame with eye textures creates them again.
         destroy_swapchains();
         return false;
     }
@@ -890,7 +890,11 @@ bool PicoSpaceProOpenXRBackend::copy_into_swapchain(EyeSwapchain& sc, ID3D11Text
     }
 
     XrSwapchainImageReleaseInfo ri{ XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
-    return XR_SUCCEEDED(xrReleaseSwapchainImage(sc.handle, &ri));
+    if (XR_FAILED(xrReleaseSwapchainImage(sc.handle, &ri))) {
+        destroy_swapchains();
+        return false;
+    }
+    return true;
 }
 
 bool PicoSpaceProOpenXRBackend::submit_stereo_frame(

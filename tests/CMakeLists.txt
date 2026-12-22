@@ -148,22 +148,26 @@ set_tests_properties(depthxr_host_eye_image PROPERTIES
     SKIP_REGULAR_EXPRESSION "an elevated process ignores XR_RUNTIME_JSON"
 )
 
-# The same run with the Nth swapchain image wait failed, which leaves that image acquired. The
-# host has to give the swapchains back and build new ones without losing the session, so the
-# mock must see no call out of order and no layer on a swapchain that is gone.
-add_test(NAME depthxr_host_eye_image_wait_failure
-    COMMAND depthxr_host_eye_image_test
-        "$<TARGET_FILE:DepthXRHost>"
-        "$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json"
-        "${CMAKE_CURRENT_BINARY_DIR}/host_eye_image_wait_dump"
-)
-set_tests_properties(depthxr_host_eye_image_wait_failure PROPERTIES
-    LABELS gpu
-    TIMEOUT 180
-    ENVIRONMENT "DEPTHXR_MOCK_FAIL_WAIT_AFTER=5"
-    FAIL_REGULAR_EXPRESSION "called twice without a release;swapchain does not exist;submit_stereo_frame failed"
-    SKIP_REGULAR_EXPRESSION "an elevated process ignores XR_RUNTIME_JSON"
-)
+# The same run with one wait for a swapchain image or one release of it failed, which leaves
+# that image acquired. The host has to give the swapchains back and build new ones without
+# losing the session, so the mock must see no call out of order and no layer on a swapchain
+# that is gone.
+foreach(call wait release)
+    string(TOUPPER ${call} switch)
+    add_test(NAME depthxr_host_eye_image_${call}_failure
+        COMMAND depthxr_host_eye_image_test
+            "$<TARGET_FILE:DepthXRHost>"
+            "$<TARGET_FILE_DIR:depthxr_mock_openxr>/depthxr_mock_openxr.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/host_eye_image_${call}_dump"
+    )
+    set_tests_properties(depthxr_host_eye_image_${call}_failure PROPERTIES
+        LABELS gpu
+        TIMEOUT 180
+        ENVIRONMENT "DEPTHXR_MOCK_FAIL_${switch}_AFTER=5"
+        FAIL_REGULAR_EXPRESSION "called twice without a release;swapchain does not exist;submit_stereo_frame failed"
+        SKIP_REGULAR_EXPRESSION "an elevated process ignores XR_RUNTIME_JSON"
+    )
+endforeach()
 
 # The same producer against a runtime that refuses the game's GPU, which the test program asks
 # the mock for. The host can only wait and try again, and all the while it has to tell the
