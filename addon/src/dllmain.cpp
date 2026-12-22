@@ -477,7 +477,7 @@ void handle_hotkeys(effect_runtime* runtime) {
         set_toast(g_state.settings.enabled ? "DepthXR: Stereo 3D Enabled (F9)" : "DepthXR: Stereo 3D Paused (F9)", 3.0f);
     }
     if (runtime->is_key_pressed(VK_F10)) {
-        static const char* kPreviewNames[] = { "Off (2D)", "Side-by-Side", "Anaglyph", "Depth Map", "Inpaint Mask" };
+        static const char* kPreviewNames[] = { "Off (2D)", "Side-by-Side", "Anaglyph", "Depth Map", "Disocclusion Mask" };
         static_assert(std::size(kPreviewNames) == std::size(kDesktopPreviewChoices));
         const size_t next = (desktop_preview_choice(g_state.settings.desktop_preview_mode) + 1) % std::size(kDesktopPreviewChoices);
         g_state.settings.desktop_preview_mode = static_cast<int32_t>(kDesktopPreviewChoices[next]);
