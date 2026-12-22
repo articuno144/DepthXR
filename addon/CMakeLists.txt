@@ -14,6 +14,8 @@ add_custom_command(
     COMMENT "Embedding stereo_dibr.hlsl into C++ header"
 )
 
+configure_file(version.rc.in "${GEN_DIR}/version.rc" @ONLY)
+
 add_library(DepthXR_Addon SHARED
     src/dllmain.cpp
     src/depth_tracker.cpp
@@ -22,6 +24,7 @@ add_library(DepthXR_Addon SHARED
     src/stereo_dibr_d3d12.cpp
     src/overlay_ui.cpp
     "${GEN_HLSL_HPP}"
+    "${GEN_DIR}/version.rc"
 )
 
 set_target_properties(DepthXR_Addon PROPERTIES
