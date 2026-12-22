@@ -182,7 +182,7 @@ Releases 1.0.0 to 1.0.2 were run in **4 commercial PC games** on Unreal Engine 4
 | **Terra Nil** | Unity 3D (DX12) | `1920x1080` | `1920x1080` Reversed-Z (pre-clear copy, 120 draws) | `0.09 - 0.13 ms` @ 163 FPS | `68.0 px` (`-48` to `+20 px`) | `0.9287` | `XR_KHR_composition_layer_cylinder` | PASS |
 | **Journey** | Custom Engine (DX11) | `1920x1080` | `1920x1080` Standard-Z (adaptive barrel lens `0.894/+0.078 -> 0.943/+0.054`) | `< 0.50 ms` @ 60 FPS | `83.5 px` (`-37` to `+47 px`) | Checked by eye at 200% | `XrCompositionLayerQuad` | PASS |
 
-Add-on CPU time is what the add-on costs the game's render thread per frame, not the GPU time of the shaders. The search for the disparity stopped at 48 px, so a span that begins at `-48 px` is a lower bound. The method, the hardware and all verification sheets are in [docs/VALIDATION_REPORT.md](docs/VALIDATION_REPORT.md).
+Add-on CPU time is what the add-on costs the game's render thread per frame, not the GPU time of the shaders. On an RTX 5090 the shaders take 1.2 to 2.5 ms per frame at `3840x2160` per eye and 0.5 to 0.9 ms at `2560x1440`, measured on synthetic scenes with the default settings. The search for the disparity stopped at 48 px, so a span that begins at `-48 px` is a lower bound. The method, the hardware and all verification sheets are in [docs/VALIDATION_REPORT.md](docs/VALIDATION_REPORT.md).
 
 ---
 

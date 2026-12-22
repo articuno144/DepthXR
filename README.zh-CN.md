@@ -182,7 +182,7 @@ DepthXRHost.exe --plugin path\to\custom_headset.dll --backend custom_hmd
 | **伊始之地 (Terra Nil)** | Unity 3D (DX12) | `1920x1080` | `1920x1080` Reversed-Z（清屏前快照，120 draws） | `0.09 - 0.13 ms` @ 163 FPS | `68.0 px`（`-48` 至 `+20 px`） | `0.9287` | `XR_KHR_composition_layer_cylinder` | 通过 |
 | **风之旅人 (Journey)** | 自研引擎 (DX11) | `1920x1080` | `1920x1080` Standard-Z（自适应动态镜头对齐 `0.894/+0.078 -> 0.943/+0.054`） | `< 0.50 ms` @ 60 FPS | `83.5 px`（`-37` 至 `+47 px`） | 放大到 200% 目视检查 | `XrCompositionLayerQuad` | 通过 |
 
-插件 CPU 耗时是插件每帧占用游戏渲染线程的时间，不是着色器的 GPU 耗时。当时的视差搜索最多到 48 px，所以从 `-48 px` 开始的跨度只是下限。测试方法、硬件配置与全部核验图见 [docs/VALIDATION_REPORT.md](docs/VALIDATION_REPORT.md)。
+插件 CPU 耗时是插件每帧占用游戏渲染线程的时间，不是着色器的 GPU 耗时。在 RTX 5090 上，着色器每帧的 GPU 耗时是 1.2 到 2.5 ms（单眼 `3840x2160`）或 0.5 到 0.9 ms（单眼 `2560x1440`），用默认设置在合成场景上测得。当时的视差搜索最多到 48 px，所以从 `-48 px` 开始的跨度只是下限。测试方法、硬件配置与全部核验图见 [docs/VALIDATION_REPORT.md](docs/VALIDATION_REPORT.md)。
 
 ---
 

@@ -103,6 +103,18 @@ $$\text{shift}(d) = \text{clamp}\!\left(\left(\frac{1}{c + 0.08} - \frac{1}{d + 
 
 The monitor shows the plain game by default. `F10` cycles through a side-by-side picture (each eye in half the width), a red-cyan anaglyph, the depth map with the HUD marked green, and the mask of filled holes. The preview is drawn over the back buffer after the eye textures are finished, so it never changes what the headset shows.
 
+### GPU time
+
+Passes 1 to 3 for both eyes on an RTX 5090, median of 200 frames, measured with D3D11 timestamp queries on synthetic scenes:
+
+| Scene and settings | `2560x1440` per eye | `3840x2160` per eye |
+| :--- | :---: | :---: |
+| Large objects, default settings | 0.5 ms | 1.2 ms |
+| Picture full of thin stems, default settings | 0.9 ms | 2.5 ms |
+| Thin stems, `separation` 4 and `max_disparity_pct` 6 | 1.7 ms | 4.9 ms |
+
+Pass 2 takes most of it. Its time grows with the spread of the shifts in a neighbourhood and with the number of holes.
+
 ---
 
 ## 3. Zero-copy GPU IPC (`common/include/depthxr/ipc_protocol.hpp`)
