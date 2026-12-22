@@ -4,6 +4,72 @@ All notable changes to **DepthXR** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3] - 2026-12-22
+
+The add-on and the host of this release only work with each other. After the update, install DepthXR again into every game through `DepthXR.bat`. When the two come from different releases, the host window says so and the DepthXR tab in ReShade names it as a possible cause.
+
+### Fixed
+
+Depth
+
+- Games no longer fail to create their depth buffer when ReShade's Generic Depth add-on is not active. DepthXR changed the format of these buffers and now leaves them alone.
+- The depth of the scene survives when a game clears a shadow map or another buffer in the same frame.
+- A second window of the game no longer takes the depth away from the main one.
+- The overlay and the host report depth only for frames that really used it.
+- Depth is read only inside the part of the buffer the game draws to, also when it is stored upside down. Games with dynamic resolution or an upscaler need this.
+- Menus, maps and videos over the scene no longer make the automatic alignment lock onto a wrong lens correction. In a test with 280 unrelated pictures none locks any more. One fit takes 4 ms instead of 18 ms on average and 6 ms instead of 45 ms at worst.
+
+Picture
+
+- D3D11 games with an sRGB back buffer are no longer too dark in the headset.
+- The depth effect of wide pictures no longer stops at 96 pixels. The search now reaches as far as `max_disparity_pct` allows.
+- The HUD no longer bleeds into filled holes or takes the depth of the scene beside it. `hud_parallax_offset` moves the HUD as one piece, and a positive value puts it behind the screen.
+- The left and right edge of the picture no longer fold over at a high `max_disparity_pct`.
+- Very bright colours of floating-point back buffers no longer come out darker than less bright ones.
+- With a multisampled back buffer the headset gets the frame after all ReShade effects.
+- The desktop preview works on BGRA and 10-bit back buffers in D3D12.
+
+Host
+
+- A game that shows no frame for a while, for example during loading, keeps its host.
+- A second program with the add-on no longer disturbs the game that is streaming.
+- A game that starts right after another one gets 3D.
+- The host waits for the GPU before it lets go of the game's textures and the headset's swapchains. Before, the NVIDIA driver could reset the GPU when the host ended beside a Direct3D 12 game, which stopped everything on the screen for some seconds.
+- A lost OpenXR session or instance comes back without help. The waits between attempts grow from 1.5 to 30 seconds, so the headset does not flicker in and out of 3D.
+- After you leave 3D from inside the headset the host stays out until you ask for it (`F12`, `Ctrl+Alt+V`, `C` in its window) or start another game.
+- The curved screen checkbox in the game works without `--curved-screen`, and the curved screen has the width you set.
+- A runtime on another GPU, or one without RGBA8 swapchains, gives a message instead of a black screen.
+- Arrow and function keys in the host window no longer act as letters. Closing the window ends the session properly. `Ctrl+Alt+V` stays free on keyboard layouts where it types a character.
+- A SteamVR that is still starting is no longer shut down as frozen.
+
+Settings and tools
+
+- Per-game settings work in folders with characters the Windows language does not know. A single bad value no longer discards the rest of the file, and values outside their range are limited.
+- Hotkeys do nothing while the ReShade overlay is open.
+- Installing again keeps the settings you saved. Uninstalling while the game runs says what is left and can be repeated.
+- The anti-cheat check also finds EasyAntiCheat in the root folder of Unreal Engine games and knows five more markers.
+- `DepthXR.bat` finds Python through `py -3` as well and shows the error when the manager fails.
+
+### Changed
+
+- GPU IPC protocol v3. The add-on that streams owns the shared block, and the host opens the game's textures only on the game's GPU.
+- The host refuses unknown options and missing values, and its exit code tells why it ended. The README lists the codes.
+- The stereo shaders take less GPU time. On an RTX 5090 at `3840x2160` per eye they need 1.2 ms instead of 2.9 ms in a scene of large objects and 2.5 ms instead of 3.9 ms in one full of thin stems.
+- The two side-by-side previews showed the same picture and are one now.
+- The manager uses only ReShade 6.8.0, the version DepthXR is built for. Before, it took any ReShade installer it found in the Downloads folder.
+- The release ZIP contains the licenses of the libraries it ships, and the release build stops when the tag does not match `VERSION`.
+
+### Added
+
+- The DepthXR tab in ReShade says what the host is doing, for example that it is connecting or why it is still waiting.
+- ReShade lists the version of the add-on.
+- `--expect-runtime` and `--no-register` for the host, so that tests never touch a real headset.
+- 18 test cases (`ctest`), among them a run of the core suite on the software rasterizer that also runs in CI.
+
+### Removed
+
+- `--flat-screen` in the manager, which had no effect. The host still has it.
+
 ## [1.0.2] - 2026-12-20
 
 ### Added and fixed
