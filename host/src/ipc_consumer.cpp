@@ -49,23 +49,23 @@ bool IpcConsumer::ensure_default_device() {
     return device_ || create_device(nullptr);
 }
 
-bool IpcConsumer::is_producer_alive() {
-    if (!shm_) return false;
+uint32_t IpcConsumer::live_producer_pid() {
+    if (!shm_) return 0;
     const auto& a = shm_.get()->addon;
-    if (!speaks_this_protocol(a)) return false;
+    if (!speaks_this_protocol(a)) return 0;
 
     const uint32_t pid = a.producer_pid.load(std::memory_order_acquire);
     if (pid != watched_pid_) {
         watched_pid_ = pid;
         watched_process_.reset(pid != 0 ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr);
     }
-    if (pid == 0) return false;
-    if (watched_process_) {
-        return WaitForSingleObject(watched_process_.get(), 0) == WAIT_TIMEOUT;
-    }
-    // The process is gone, or it runs elevated and cannot be opened from here.
+    if (pid == 0) return 0;
+    // Without a handle the process is gone, or it runs elevated and cannot be opened from here.
     // Its heartbeat tells the two apart.
-    return heartbeat_is_fresh(a.producer_heartbeat_ms.load(std::memory_order_acquire), now_ms());
+    const bool alive = watched_process_
+        ? WaitForSingleObject(watched_process_.get(), 0) == WAIT_TIMEOUT
+        : heartbeat_is_fresh(a.producer_heartbeat_ms.load(std::memory_order_acquire), now_ms());
+    return alive ? pid : 0;
 }
 
 bool IpcConsumer::create_device(IDXGIAdapter* adapter) {

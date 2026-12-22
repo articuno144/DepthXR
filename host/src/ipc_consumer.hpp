@@ -45,8 +45,9 @@ public:
     ID3D11DeviceContext* d3d11_context() const { return context_.Get(); }
     bool ensure_default_device();
 
-    // True while the game process exists, whether or not it is presenting frames.
-    bool is_producer_alive();
+    // The process ID of the game that streams, whether or not it is presenting frames, or 0
+    // when there is none.
+    uint32_t live_producer_pid();
 
 private:
     struct Luid {

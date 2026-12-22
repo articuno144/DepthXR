@@ -488,13 +488,15 @@ int main(int argc, char** argv) {
     bool backend_initialized = false;
     bool ever_saw_game = false;
     bool logged_live_banner = false;
-    bool logged_standby = false;
     // Set when the player left 3D from inside the headset. The host then stays out until it is
     // asked back or another game starts.
     bool waiting_for_return_request = false;
-    bool producer_was_alive = false;
+    uint32_t last_game_pid = 0;
     const std::string return_hint = std::string("Left 3D from the headset. Press F12 in the game") +
         (global_hotkey_ok ? " or Ctrl+Alt+V" : "") + " to return.";
+    const std::string standby_hint = "Standby - launch any DepthXR game to enter 3D automatically";
+    // The one of the two that was published last, empty while a game streams.
+    std::string standby_text;
     int consecutive_init_failures = 0;
     uint64_t submitted_xr_frames = 0;
     uint64_t submitted_frames = 0;
@@ -605,15 +607,16 @@ int main(int argc, char** argv) {
             consecutive_init_failures = 0;
             waiting_for_return_request = false;
         }
-        const bool producer_alive = has_frame || consumer.is_producer_alive();
-        if (producer_alive && !producer_was_alive) {
+        const uint32_t producer_pid = consumer.live_producer_pid();
+        const bool producer_alive = (producer_pid != 0);
+        if (producer_alive && producer_pid != last_game_pid) {
+            last_game_pid = producer_pid;
             waiting_for_return_request = false;
         }
-        producer_was_alive = producer_alive;
         if (has_frame) {
             ever_saw_game = true;
             last_frame_tp = now_tp;
-            logged_standby = false;
+            standby_text.clear();
         }
 
         if (!has_frame && !eager_session) {
@@ -629,14 +632,13 @@ int main(int argc, char** argv) {
                 }
             }
 
-            if (!backend_initialized && !logged_standby) {
-                logged_standby = true;
+            const std::string& text = (waiting_for_return_request && producer_alive) ? return_hint : standby_hint;
+            if (!backend_initialized && standby_text != text) {
+                standby_text = text;
                 depthxr::HeadsetTelemetry standby_t{};
-                standby_t.status_message = waiting_for_return_request
-                    ? return_hint
-                    : "Standby - launch any DepthXR game to enter 3D automatically";
+                standby_t.status_message = text;
                 consumer.publish_host_telemetry(backend->display_name(), standby_t);
-                std::printf("[DepthXRHost] Standby (headset free, no black screen). Waiting for a DepthXR game...\n");
+                std::printf("[DepthXRHost] %s\n", text.c_str());
                 std::fflush(stdout);
             }
         }
