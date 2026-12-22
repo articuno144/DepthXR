@@ -81,8 +81,8 @@ float EncodeNormalizedDisparity(float linDepth01)
 
 // CS_StereoSynthesize looks for the source of a pixel at most this many pixels to either side.
 static const int kMaxSearchRadius = 480;
-// What the search keeps free on top of the widest shift. The head shift stays below 1.5 pixels and
-// a segment ends one pixel after it starts.
+// A source farther beside its shift than this cannot land on a pixel. The head parallax takes up to
+// 1.35 pixels of it, the length of a segment and the tolerance of a point the rest.
 static const int kSearchMarginPx = 4;
 
 // The widest shift of an eye, in pixels. The settings arrive inside their ranges (see `limits` in
@@ -343,8 +343,24 @@ Texture2D<float4>   gPrepDepthTex   : register(t1);
 RWTexture2D<float4> gRawLeftOut     : register(u0);
 RWTexture2D<float4> gRawRightOut    : register(u1);
 
-// One thread group of 64 pixels and the reach of the search on both sides.
-groupshared float4 sPrepTile[64 + 2 * kMaxSearchRadius];
+// One thread group of 64 pixels and the reach of the search on both sides. It holds half floats like
+// the texture it comes from, because the GPU runs fewer groups at once the more memory each takes.
+groupshared uint2 sPrepTile[64 + 2 * kMaxSearchRadius];
+// The smallest and the largest shift in the tile, rounded outwards to whole pixels.
+groupshared int sMinShiftPx;
+groupshared int sMaxShiftPx;
+
+void StorePrep(int i, float4 info)
+{
+    uint4 halves = f32tof16(info);
+    sPrepTile[i] = halves.xz | (halves.yw << 16);
+}
+
+float4 LoadPrep(int i)
+{
+    uint2 halves = sPrepTile[i];
+    return f16tof32(uint4(halves.x, halves.x >> 16, halves.y, halves.y >> 16));
+}
 
 // What the alpha of a raw eye pixel tells CS_TemporalInpaint. Below 0.05 the pixel is a hole. A
 // scene pixel carries its depth, from 0.10 for the nearest to 1 for the farthest. A HUD pixel
@@ -352,80 +368,115 @@ groupshared float4 sPrepTile[64 + 2 * kMaxSearchRadius];
 static const float kHudAlpha   = 0.075f;
 static const float kSceneAlpha = 0.09f;
 
-void UpdateEyeHit(
-    float targetX,
-    int xs,
-    float prevP,
-    float nextP,
-    float prevDepth,
-    float nextDepth,
-    bool depthCont,
-    float maxContSpan,
-    bool prevCloser,
-    inout bool foundHit,
-    inout float bestDepth,
-    inout float bestSrcX)
+// Farther away no column scores better as background than the pixel's own.
+static const int kBackgroundReachPx = 84;
+
+struct EyeHit
 {
-    float span = nextP - prevP;
-    if (depthCont && span > 0.0f && span <= maxContSpan)
+    bool  found;
+    float depth;
+    float srcX;
+};
+
+// Finds the nearest surface that lands on a pixel in one eye. eyeSign is -1 for the left eye and 1
+// for the right. xMin and xMax are the first and the last segment inside the tile and the picture.
+EyeHit FindEyeHit(int targetX, float eyeSign, int xMin, int xMax, int tileOriginX, float headShiftX)
+{
+    EyeHit hit;
+    hit.found = false;
+    hit.depth = 10.0f;
+    hit.srcX  = float(targetX);
+
+    int lowShift  = (eyeSign < 0.0f) ? sMinShiftPx : -sMaxShiftPx;
+    int highShift = (eyeSign < 0.0f) ? sMaxShiftPx : -sMinShiftPx;
+    int firstX = clamp(targetX + lowShift - kSearchMarginPx, xMin, xMax);
+    int lastX  = min(targetX + highShift + kSearchMarginPx, xMax);
+
+    float4 prevInfo = LoadPrep(firstX - tileOriginX);
+    float  prevP    = float(firstX) + eyeSign * prevInfo.x + headShiftX * (1.0f - prevInfo.y) * 0.15f;
+
+    [loop]
+    for (int xs = firstX; xs <= lastX; ++xs)
     {
-        if (targetX >= prevP - 0.002f && targetX <= nextP + 0.002f)
+        float4 nextInfo = LoadPrep(xs + 1 - tileOriginX);
+        float  nextP    = float(xs + 1) + eyeSign * nextInfo.x + headShiftX * (1.0f - nextInfo.y) * 0.15f;
+
+        float depthDiff   = abs(nextInfo.y - prevInfo.y);
+        float maxContSpan = (depthDiff < 0.025f) ? 3.75f : 2.25f;
+        float span        = nextP - prevP;
+        if (depthDiff < gDepthEdgeThreshold && span > 0.0f && span <= maxContSpan)
         {
-            float t = (span > 1e-4f) ? saturate((targetX - prevP) / span) : 0.5f;
-            float segDepth = lerp(prevDepth, nextDepth, t);
-            if (!foundHit || segDepth < bestDepth)
+            if (float(targetX) >= prevP - 0.002f && float(targetX) <= nextP + 0.002f)
             {
-                foundHit  = true;
-                bestDepth = segDepth;
-                bestSrcX  = float(xs) + t;
-            }
-        }
-    }
-    else
-    {
-        if (prevCloser)
-        {
-            if (abs(prevP - targetX) <= 0.55f && (!foundHit || prevDepth < bestDepth))
-            {
-                foundHit  = true;
-                bestDepth = prevDepth;
-                bestSrcX  = float(xs);
+                float t = (span > 1e-4f) ? saturate((float(targetX) - prevP) / span) : 0.5f;
+                float segDepth = lerp(prevInfo.y, nextInfo.y, t);
+                if (segDepth < hit.depth)
+                {
+                    hit.found = true;
+                    hit.depth = segDepth;
+                    hit.srcX  = float(xs) + t;
+                }
             }
         }
         else
         {
-            if (abs(nextP - targetX) <= 0.55f && (!foundHit || nextDepth < bestDepth))
+            bool  prevCloser  = (prevInfo.y <= nextInfo.y);
+            float closerP     = prevCloser ? prevP : nextP;
+            float closerDepth = prevCloser ? prevInfo.y : nextInfo.y;
+            if (abs(closerP - float(targetX)) <= 0.55f && closerDepth < hit.depth)
             {
-                foundHit  = true;
-                bestDepth = nextDepth;
-                bestSrcX  = float(xs + 1);
+                hit.found = true;
+                hit.depth = closerDepth;
+                hit.srcX  = float(prevCloser ? xs : xs + 1);
             }
         }
+
+        prevInfo = nextInfo;
+        prevP    = nextP;
     }
+    return hit;
 }
 
-float4 SampleWarpedEye(
-    bool foundHit,
-    float bestDepth,
-    float bestSrcX,
-    float bgSrcX,
-    int y,
-    float heightF,
-    float invW,
-    float invH,
-    float uvY,
-    float headShiftY)
+// The column that gives a hole its first colour. The nearer, the deeper and the farther from a depth
+// edge it is, the better it scores. The background of a hole continues to its left in the left eye
+// and to its right in the right eye, so a column on the other side scores worse.
+float FindBackgroundColumn(int targetX, float eyeSign, int xMin, int xMax, int tileOriginX)
 {
-    if (foundHit)
+    float bestScore = 1e9f;
+    float bestX     = float(targetX);
+    int   lastX     = min(targetX + kBackgroundReachPx, xMax);
+
+    [loop]
+    for (int xs = max(targetX - kBackgroundReachPx, xMin); xs <= lastX; ++xs)
     {
-        float bestSrcY = clamp(float(y) + headShiftY * (1.0f - bestDepth) * 0.15f, 0.0f, heightF - 1.0f);
-        float2 eyeUv = float2((bestSrcX + 0.5f) * invW, (bestSrcY + 0.5f) * invH);
-        float3 col = ClipToDisplayRange(gSourceColorTex.SampleLevel(gLinearClamp, eyeUv, 0).rgb);
-        return float4(col, 0.10f + 0.90f * saturate(bestDepth));
+        float4 info  = LoadPrep(xs - tileOriginX);
+        float  dx    = float(xs - targetX);
+        float  score = abs(dx) + info.w * 36.0f - info.y * 48.0f + ((dx * eyeSign < 0.0f) ? 64.0f : 0.0f);
+        if (info.z < 0.5f && score < bestScore)
+        {
+            bestScore = score;
+            bestX     = float(xs);
+        }
     }
-    float2 bgUv = float2((bgSrcX + 0.5f) * invW, uvY);
-    float3 bgCol = ClipToDisplayRange(gSourceColorTex.SampleLevel(gLinearClamp, bgUv, 0).rgb);
-    return float4(bgCol, 0.0f);
+    return bestX;
+}
+
+float4 WarpedEyePixel(int2 pixel, float eyeSign, int xMin, int xMax, int tileOriginX, float2 headShift)
+{
+    float2 invSize = 1.0f / max(float2(gOutSize), float2(1.0f, 1.0f));
+
+    EyeHit hit = FindEyeHit(pixel.x, eyeSign, xMin, xMax, tileOriginX, headShift.x);
+    if (!hit.found)
+    {
+        float  bgX  = FindBackgroundColumn(pixel.x, eyeSign, xMin, xMax, tileOriginX);
+        float2 bgUv = (float2(bgX, float(pixel.y)) + 0.5f) * invSize;
+        return float4(ClipToDisplayRange(gSourceColorTex.SampleLevel(gLinearClamp, bgUv, 0).rgb), 0.0f);
+    }
+
+    float  srcY  = clamp(float(pixel.y) + headShift.y * (1.0f - hit.depth) * 0.15f, 0.0f, float(gOutSize.y) - 1.0f);
+    float2 eyeUv = (float2(hit.srcX, srcY) + 0.5f) * invSize;
+    float3 col   = ClipToDisplayRange(gSourceColorTex.SampleLevel(gLinearClamp, eyeUv, 0).rgb);
+    return float4(col, 0.10f + 0.90f * saturate(hit.depth));
 }
 
 [numthreads(64, 1, 1)]
@@ -451,12 +502,26 @@ void CS_StereoSynthesize(
     int tileCount   = 64 + 2 * searchRadius;
     int safeY       = min(y, outH - 1);
 
+    if (gtid.x == 0u)
+    {
+        sMinShiftPx = kMaxSearchRadius;
+        sMaxShiftPx = -kMaxSearchRadius;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float minShiftPx = float(kMaxSearchRadius);
+    float maxShiftPx = -float(kMaxSearchRadius);
     [loop]
     for (int i = int(gtid.x); i < tileCount; i += 64)
     {
         int loadX = clamp(tileOriginX + i, 0, outW - 1);
-        sPrepTile[i] = gPrepDepthTex.Load(int3(loadX, safeY, 0));
+        float4 info = gPrepDepthTex.Load(int3(loadX, safeY, 0));
+        StorePrep(i, info);
+        minShiftPx = min(minShiftPx, info.x);
+        maxShiftPx = max(maxShiftPx, info.x);
     }
+    InterlockedMin(sMinShiftPx, int(floor(minShiftPx)));
+    InterlockedMax(sMaxShiftPx, int(ceil(maxShiftPx)));
     GroupMemoryBarrierWithGroupSync();
 
     if (int(dtid.x) >= outW || y >= outH)
@@ -464,7 +529,7 @@ void CS_StereoSynthesize(
 
     int2 outCoord = int2(dtid.xy);
     float2 uv     = (float2(dtid.xy) + 0.5f) * float2(invW, invH);
-    float4 centerInfo = sPrepTile[int(gtid.x) + searchRadius];
+    float4 centerInfo = LoadPrep(int(gtid.x) + searchRadius);
 
     if (centerInfo.z > 0.5f || gHasValidDepth == 0u)
     {
@@ -477,84 +542,14 @@ void CS_StereoSynthesize(
         return;
     }
 
-    float headShiftX = clamp(gHeadOffsetX, -0.15f, 0.15f) * gMicroParallaxStrength * 60.0f;
-    float headShiftY = clamp(gHeadOffsetY, -0.10f, 0.10f) * gMicroParallaxStrength * 40.0f;
+    float2 headShift = float2(
+        clamp(gHeadOffsetX, -0.15f, 0.15f) * gMicroParallaxStrength * 60.0f,
+        clamp(gHeadOffsetY, -0.10f, 0.10f) * gMicroParallaxStrength * 40.0f);
 
     int xMin = max(0, outCoord.x - searchRadius);
     int xMax = min(outW - 2, outCoord.x + searchRadius - 1);
-
-    float targetX = float(outCoord.x);
-
-    float bestDepthL = 10.0f;
-    float bestSrcXL  = targetX;
-    bool  foundHitL  = false;
-    float bgScoreL   = 1e9f;
-    float bgSrcXL    = targetX;
-    bool  hasBgSeedL = false;
-
-    float bestDepthR = 10.0f;
-    float bestSrcXR  = targetX;
-    bool  foundHitR  = false;
-    float bgScoreR   = 1e9f;
-    float bgSrcXR    = targetX;
-    bool  hasBgSeedR = false;
-
-    int    localIdx = xMin - tileOriginX;
-    float4 prevInfo = sPrepTile[localIdx];
-    float  prevHead = headShiftX * (1.0f - prevInfo.y) * 0.15f;
-    float  prevPL   = float(xMin) - prevInfo.x + prevHead;
-    float  prevPR   = float(xMin) + prevInfo.x + prevHead;
-
-    [loop]
-    for (int xs = xMin; xs <= xMax; ++xs)
-    {
-        ++localIdx;
-        float4 nextInfo = sPrepTile[localIdx];
-        float  nextHead = headShiftX * (1.0f - nextInfo.y) * 0.15f;
-        float  nextPL   = float(xs + 1) - nextInfo.x + nextHead;
-        float  nextPR   = float(xs + 1) + nextInfo.x + nextHead;
-
-        if (prevInfo.z < 0.5f)
-        {
-            float dx = float(xs) - targetX;
-            float baseScore = abs(dx) + prevInfo.w * 36.0f - prevInfo.y * 48.0f;
-
-            float scoreL = baseScore + ((dx <= 0.0f) ? 0.0f : 64.0f);
-            if (!hasBgSeedL || scoreL < bgScoreL)
-            {
-                hasBgSeedL = true;
-                bgScoreL   = scoreL;
-                bgSrcXL    = float(xs);
-            }
-
-            float scoreR = baseScore + ((dx >= 0.0f) ? 0.0f : 64.0f);
-            if (!hasBgSeedR || scoreR < bgScoreR)
-            {
-                hasBgSeedR = true;
-                bgScoreR   = scoreR;
-                bgSrcXR    = float(xs);
-            }
-        }
-
-        float depthDiff = abs(nextInfo.y - prevInfo.y);
-        bool depthCont = (depthDiff < gDepthEdgeThreshold);
-        float maxContSpan = (depthDiff < 0.025f) ? 3.75f : 2.25f;
-        bool prevCloser = (prevInfo.y <= nextInfo.y);
-
-        UpdateEyeHit(targetX, xs, prevPL, nextPL, prevInfo.y, nextInfo.y,
-                     depthCont, maxContSpan, prevCloser,
-                     foundHitL, bestDepthL, bestSrcXL);
-        UpdateEyeHit(targetX, xs, prevPR, nextPR, prevInfo.y, nextInfo.y,
-                     depthCont, maxContSpan, prevCloser,
-                     foundHitR, bestDepthR, bestSrcXR);
-
-        prevInfo = nextInfo;
-        prevPL   = nextPL;
-        prevPR   = nextPR;
-    }
-
-    gRawLeftOut[outCoord]  = SampleWarpedEye(foundHitL, bestDepthL, bestSrcXL, bgSrcXL, y, heightF, invW, invH, uv.y, headShiftY);
-    gRawRightOut[outCoord] = SampleWarpedEye(foundHitR, bestDepthR, bestSrcXR, bgSrcXR, y, heightF, invW, invH, uv.y, headShiftY);
+    gRawLeftOut[outCoord]  = WarpedEyePixel(outCoord, -1.0f, xMin, xMax, tileOriginX, headShift);
+    gRawRightOut[outCoord] = WarpedEyePixel(outCoord,  1.0f, xMin, xMax, tileOriginX, headShift);
 }
 
 Texture2D<float4>   gInRawLeft     : register(t0);

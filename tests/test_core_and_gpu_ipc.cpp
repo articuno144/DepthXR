@@ -776,6 +776,101 @@ void test_shader_wide_disparity_reaches_the_far_field(StereoShaderRig& rig) {
         "Shader moves the far field by the full disparity on a 4096 pixel wide eye");
 }
 
+// What one eye shows at a column of a row that CS_PrepareDepth wrote. It tries every column as the
+// source, so it has none of the shortcuts of CS_StereoSynthesize.
+struct SeenAt {
+    // The depth of the nearest surface that lands there. Above 1 nothing does, which makes a hole.
+    float depth = 10.0f;
+    // The column that gives a hole its first colour.
+    uint32_t background_x = 0;
+};
+
+SeenAt search_whole_row(const std::array<float, 4>* prep, uint32_t width, uint32_t target,
+                        float eye_sign, float head_shift_px, float edge_threshold) {
+    const float at = static_cast<float>(target);
+    auto lands_at = [&](uint32_t x) {
+        return static_cast<float>(x) + eye_sign * prep[x][0] + head_shift_px * (1.0f - prep[x][1]) * 0.15f;
+    };
+    SeenAt seen;
+    float best_score = 1e9f;
+    for (uint32_t x = 0; x + 1 < width; ++x) {
+        const float depth = prep[x][1], next_depth = prep[x + 1][1];
+        const float from = lands_at(x), to = lands_at(x + 1);
+        const float step = std::fabs(next_depth - depth);
+        const float span = to - from;
+        if (step < edge_threshold && span > 0.0f && span <= (step < 0.025f ? 3.75f : 2.25f)) {
+            if (at >= from - 0.002f && at <= to + 0.002f) {
+                const float t = (span > 1e-4f) ? std::clamp((at - from) / span, 0.0f, 1.0f) : 0.5f;
+                seen.depth = std::min(seen.depth, depth + t * (next_depth - depth));
+            }
+        } else if (std::fabs((depth <= next_depth ? from : to) - at) <= 0.55f) {
+            seen.depth = std::min({ seen.depth, depth, next_depth });
+        }
+
+        const float dx = static_cast<float>(x) - at;
+        const float score = std::fabs(dx) + prep[x][3] * 36.0f - depth * 48.0f + (dx * eye_sign < 0.0f ? 64.0f : 0.0f);
+        if (prep[x][2] < 0.5f && score < best_score) {
+            best_score = score;
+            seen.background_x = x;
+        }
+    }
+    return seen;
+}
+
+void test_shader_search_finds_what_the_whole_row_holds(StereoShaderRig& rig) {
+    constexpr uint32_t W = 2048, H = 4;
+    // Each row is a chain of blocks of random width at random depths. Near and far blocks and HUD
+    // panels come up more often than the rest. The colour numbers the columns.
+    ShaderScene scene;
+    scene.width = W;
+    scene.height = H;
+    uint32_t state = 1;
+    auto next = [&state](uint32_t below) {
+        state = state * 1664525u + 1013904223u;
+        return (state >> 16) % below;
+    };
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W;) {
+            const uint32_t end = std::min(W, x + 4 + next(120));
+            const uint32_t kind = next(8);
+            const float raw = (kind == 0) ? 0.0f
+                            : raw_depth_of(kind < 3 ? 0.02f : kind < 5 ? 1.0f : 0.05f + 0.01f * static_cast<float>(next(95)));
+            for (; x < end; ++x) {
+                scene.color.push_back(pack_rgb(static_cast<int>(x & 255u), static_cast<int>(x >> 8), 128));
+                scene.depth.push_back(raw);
+            }
+        }
+    }
+    scene.settings.depth_convention = static_cast<int32_t>(depthxr::DepthConvention::StandardZ);
+    scene.settings.separation = 4.0f;
+    scene.settings.max_disparity_pct = 6.0f;
+    scene.settings.micro_parallax_strength = 1.0f;
+
+    int compared = 0, holes = 0, wrong = 0;
+    for (const float head_x : { -0.15f, 0.15f }) {
+        scene.head_offset_m[0] = head_x;
+        const ShaderFrame frame = rig.render(scene);
+        for (uint32_t i = 0; i < W * H; ++i) {
+            const uint32_t row = i / W * W;
+            if (frame.prep[i][2] > 0.5f) continue;
+            for (const float eye_sign : { -1.0f, 1.0f }) {
+                const SeenAt want = search_whole_row(&frame.prep[row], W, i - row, eye_sign, head_x * 60.0f,
+                                                     scene.settings.depth_edge_threshold);
+                const uint32_t shown = (eye_sign < 0.0f ? frame.raw_left : frame.raw_right)[i];
+                const int alpha = static_cast<int>(shown >> 24);
+                const bool hole = want.depth > 1.0f;
+                ++compared;
+                holes += hole;
+                wrong += hole ? (alpha != 0 || (shown ^ scene.color[row + want.background_x]) << 8 != 0)
+                              : (std::abs(alpha - static_cast<int>(std::lround((0.10f + 0.90f * want.depth) * 255.0f))) > 1);
+            }
+        }
+    }
+    std::printf("  Search against every column of the row: %d pixels, %d of them holes, %d wrong\n", compared, holes, wrong);
+    // A GPU may round a surface that lands right on a limit to the other side of it.
+    EXPECT_TRUE(wrong <= 3, "Shader finds the surface and the hole colour that a search of the whole row finds");
+}
+
 void test_shader_hud_is_left_alone_and_fills_no_hole(StereoShaderRig& rig) {
     constexpr uint32_t W = 512, H = 64;
     constexpr uint32_t kHudX0 = 150, kHudX1 = 214, kObjectX1 = 290, kY0 = 8, kY1 = 56;
@@ -1389,6 +1484,7 @@ int main(int argc, char** argv) {
         test_hlsl_furry_bloom_ghosting_elimination(rig);
         test_shader_depth_and_disparity(rig);
         test_shader_wide_disparity_reaches_the_far_field(rig);
+        test_shader_search_finds_what_the_whole_row_holds(rig);
         test_shader_hud_is_left_alone_and_fills_no_hole(rig);
         test_shader_scene_beside_a_hud_keeps_its_depth(rig);
         test_shader_hud_parallax_moves_the_hud_as_one_piece(rig);

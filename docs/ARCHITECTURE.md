@@ -17,7 +17,7 @@ flowchart LR
         G1["Game Frame Rendering\n(Color + Hardware Depth Buffer)"]
         G2["DepthTracker + DepthAligner\n(Pick Buffer / Copy Before Clear / Lens Fit)"]
         G3["Pass 1: CS_PrepareDepth\n(Linearize + HUD Mask + Edge Dilation + Shift)"]
-        G4["Pass 2: CS_StereoSynthesize\n(Both Eyes in One Search)"]
+        G4["Pass 2: CS_StereoSynthesize\n(Find the Source of Each Eye Pixel)"]
         G5["Pass 3: CS_TemporalInpaint\n(Fringe Cleaning + Hole Filling)"]
         G6["Pass 4: CS_DesktopPreview\n(Optional SBS / Anaglyph / Depth / Mask)"]
         G1 --> G2 --> G3 --> G4 --> G5 --> G6
@@ -87,7 +87,7 @@ $$\text{shift}(d) = \text{clamp}\!\left(\left(\frac{1}{c + 0.08} - \frac{1}{d + 
 
 ### Pass 2 (`CS_StereoSynthesize`)
 
-- Works on rows of 64 pixels. Each group loads its part of the prepared depth into group memory and finds the source pixels of both eyes in one search. The search reaches as far as the widest shift the settings allow, at most 480 pixels to either side.
+- Works on rows of 64 pixels. Each group loads its part of the prepared depth into group memory, as far to either side as the widest shift the settings allow, at most 480 pixels. For each eye a pixel then tries only the columns that the shifts in that part can bring to it.
 - The left eye sees a pixel at $x - \text{shift}(d)$, the right eye at $x + \text{shift}(d)$. Both also get a shift from the head position that grows towards the viewer. It stays below half a pixel by default and below 1.4 pixels at full `micro_parallax_strength`.
 - Neighbouring pixels on one surface form a segment, and the shader solves for the exact position inside it. Where surfaces overlap, the nearest wins. At a depth cliff only the foreground side is drawn, because the background side still carries blurred foreground colour.
 - Colours above 1, which only a floating-point back buffer can hold, are scaled down by their largest channel.
