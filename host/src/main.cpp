@@ -629,6 +629,8 @@ int main(int argc, char** argv) {
                     std::printf("[DepthXRHost] %s -> released VR headset (back to PICO desktop/passthrough).\n",
                         producer_alive ? "Stereo paused" : "Game closed");
                     std::fflush(stdout);
+                    // The runtime can take seconds to let go, and another game may be there by now.
+                    continue;
                 }
             }
 

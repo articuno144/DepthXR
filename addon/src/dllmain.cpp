@@ -668,10 +668,13 @@ void run_stereo_frame(effect_runtime* runtime, command_list* cmd_list, bool from
         }
     }
 
+    // A host that is there but does not answer may be the last game's, on its way out. The one
+    // automatic launch waits until it answers or is gone.
     if (streaming &&
         !g_state.host_auto_launch_attempted &&
         g_state.settings.auto_launch_host &&
-        g_state.published_frames >= 3)
+        g_state.published_frames >= 3 &&
+        (host_is_responding() || !host_process_exists()))
     {
         g_state.host_auto_launch_attempted = true;
         try_launch_host(false);
